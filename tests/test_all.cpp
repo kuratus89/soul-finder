@@ -220,6 +220,11 @@ void test_crawler_e2e() {
         // First crawler (owning hosta.example) gets hosta.example/2
         auto q1_next = st.pop_next_queued_for_host("hosta.example");
         assert(q1_next.has_value() && q1_next->url == "http://hosta.example/2");
+
+        // Verify per-host page limit enforcement
+        assert(st.get_host_crawled_count("127.0.0.1") == 2);
+        st.drop_queued_for_host("hostb.example");
+        assert(!st.pop_next_queued_for_host("hostb.example").has_value());
     }
 
     stop_srv.store(true);

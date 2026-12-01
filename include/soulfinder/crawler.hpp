@@ -35,6 +35,8 @@ public:
     void stop();
     void set_max_depth(int max_depth) { max_depth_.store(max_depth); }
     int get_max_depth() const { return max_depth_.load(); }
+    void set_max_pages_per_host(int limit) { max_pages_per_host_.store(limit); }
+    int get_max_pages_per_host() const { return max_pages_per_host_.load(); }
 
     // Re-check status (online/down) of previously discovered sites.
     int recheck_sites(int limit = 50, CrawlProgressCb progress_cb = nullptr);
@@ -47,7 +49,8 @@ private:
     const NetClient& net_;
     CrawlStats stats_;
     std::atomic<bool> stop_requested_{false};
-    std::atomic<int> max_depth_{3};
+    std::atomic<int> max_depth_{-1};
+    std::atomic<int> max_pages_per_host_{0};
 
     std::mutex host_mu_;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> host_last_hit_;

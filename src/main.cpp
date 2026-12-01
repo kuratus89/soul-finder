@@ -62,6 +62,7 @@ Global Options:
   --strict-tor                  Route ALL traffic (even clearnet) over Tor SOCKS5h
   --threads <N>                 Crawler worker threads (default: 4)
   --max-depth <N>               Max crawl depth (-1=infinite, default: -1)
+  --max-pages-per-site <N>      Max pages per website host (0=unlimited, default: 0)
   --allow-clearnet-crawl        Follow clearnet links during crawl too
 )";
 }
@@ -94,6 +95,8 @@ int main(int argc, char** argv) {
             cfg.threads = std::stoi(argv[++i]);
         } else if (a == "--max-depth" && i + 1 < argc) {
             cfg.max_depth = std::stoi(argv[++i]);
+        } else if (a == "--max-pages-per-site" && i + 1 < argc) {
+            cfg.max_pages_per_host = std::max(0, std::stoi(argv[++i]));
         } else if (a == "--allow-clearnet-crawl") {
             cfg.onion_only_crawl = false;
         } else {
@@ -318,6 +321,7 @@ int main(int argc, char** argv) {
             const std::string& v = args[3];
             auto as_bool = [](const std::string& s) { return s == "1" || s == "true" || s == "yes"; };
             if (k == "max_depth") cfg.max_depth = std::max(-1, std::stoi(v));
+            else if (k == "max_pages_per_host") cfg.max_pages_per_host = std::max(0, std::stoi(v));
             else if (k == "threads") cfg.threads = std::max(1, std::stoi(v));
             else if (k == "crawl_batch_limit") cfg.crawl_batch_limit = std::max(0, std::stoi(v));
             else if (k == "domain_delay_ms") cfg.domain_delay_ms = std::max(0, std::stoi(v));

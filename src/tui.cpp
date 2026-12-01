@@ -106,6 +106,7 @@ std::vector<SettingItem> build_settings_list(const Config& cfg) {
     return {
         {"darkweb_mode", "Darkweb Mode (true=.onion, false=normal)", cfg.darkweb_mode ? "true" : "false", true},
         {"max_depth", "Max Crawl Depth (-1=infinite)", std::to_string(cfg.max_depth), false},
+        {"max_pages_per_host", "Max Pages Per Site (0=unlimited)", std::to_string(cfg.max_pages_per_host), false},
         {"threads", "Concurrent Crawlers (no max)", std::to_string(cfg.threads), false},
         {"crawl_batch_limit", "Crawl Batch Limit (0=continuous)", std::to_string(cfg.crawl_batch_limit), false},
         {"domain_delay_ms", "Per-Host Politeness Delay (ms)", std::to_string(cfg.domain_delay_ms), false},
@@ -135,6 +136,7 @@ void apply_setting(Config& cfg, const std::string& key, const std::string& val) 
             cfg.include_clearnet_in_expand = !cfg.darkweb_mode;
         }
         else if (key == "max_depth") cfg.max_depth = std::max(-1, std::stoi(val));
+        else if (key == "max_pages_per_host") cfg.max_pages_per_host = std::max(0, std::stoi(val));
         else if (key == "threads") cfg.threads = std::max(1, std::stoi(val));
         else if (key == "crawl_batch_limit") cfg.crawl_batch_limit = std::max(0, std::stoi(val));
         else if (key == "domain_delay_ms") cfg.domain_delay_ms = std::max(0, std::stoi(val));
@@ -440,6 +442,8 @@ int TuiApp::run() {
                         apply_setting(cfg_, item.key, nv);
                         if (item.key == "max_depth" && bg_crawler) {
                             bg_crawler->set_max_depth(cfg_.max_depth);
+                        } else if (item.key == "max_pages_per_host" && bg_crawler) {
+                            bg_crawler->set_max_pages_per_host(cfg_.max_pages_per_host);
                         }
                     }
                 }

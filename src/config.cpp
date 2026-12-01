@@ -70,6 +70,7 @@ bool Config::load_from_file(const std::string& path) {
             else if (k == "allow_onion_to_clearnet_redirect") allow_onion_to_clearnet_redirect = parse_bool(v);
             else if (k == "threads") threads = std::max(1, std::stoi(v));
             else if (k == "max_depth") max_depth = std::max(-1, std::stoi(v));
+            else if (k == "max_pages_per_host") max_pages_per_host = std::max(0, std::stoi(v));
             else if (k == "crawl_batch_limit") crawl_batch_limit = std::max(0, std::stoi(v));
             else if (k == "connect_timeout_sec") connect_timeout_sec = std::max(1L, std::stol(v));
             else if (k == "request_timeout_sec") request_timeout_sec = std::max(1L, std::stol(v));
@@ -103,6 +104,7 @@ bool Config::save() const {
         << "allow_onion_to_clearnet_redirect=" << (allow_onion_to_clearnet_redirect ? "true" : "false") << "\n"
         << "threads=" << threads << "\n"
         << "max_depth=" << max_depth << "\n"
+        << "max_pages_per_host=" << max_pages_per_host << "\n"
         << "crawl_batch_limit=" << crawl_batch_limit << "\n"
         << "connect_timeout_sec=" << connect_timeout_sec << "\n"
         << "request_timeout_sec=" << request_timeout_sec << "\n"

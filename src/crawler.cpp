@@ -8,7 +8,8 @@
 namespace soulfinder {
 
 Crawler::Crawler(const Config& cfg, Storage& storage, const NetClient& net)
-    : cfg_(cfg), storage_(storage), net_(net), max_depth_(cfg.max_depth) {}
+    : cfg_(cfg), storage_(storage), net_(net),
+      max_depth_(cfg.max_depth), max_pages_per_host_(cfg.max_pages_per_host) {}
 
 void Crawler::stop() {
     stop_requested_.store(true);
@@ -93,11 +94,13 @@ void Crawler::process_item(const QueueItem& item, CrawlProgressCb progress_cb) {
             }
 
             int md = max_depth_.load();
+            int mpl = max_pages_per_host_.load();
             if (md < 0 || item.depth < md) {
                 for (const auto& link : page.links) {
                     auto p = parse_and_canonicalize_url(link);
                     if (!p.valid) continue;
                     if (cfg_.onion_only_crawl && !p.is_onion) continue;
+                    if (mpl > 0 && storage_.get_host_crawled_count(p.host) >= mpl) continue;
                     int prio = p.is_onion ? 120 : 80;
                     to_queue.push_back({p.canonical(), p.host, p.is_onion, "crawl",
                                         item.depth + 1, prio, "crawl", item.url});
@@ -207,7 +210,19 @@ void Crawler::run(int max_pages, CrawlProgressCb progress_cb) {
                     }
                 }
 
+                int mpl = max_pages_per_host_.load();
+                if (mpl > 0 && storage_.get_host_crawled_count(item->host) >= mpl) {
+                    storage_.mark_queue_done(item->id);
+                    storage_.drop_queued_for_host(item->host);
+                    release_pin();
+                    continue;
+                }
+
                 process_item(*item, progress_cb);
+                if (mpl > 0 && storage_.get_host_crawled_count(item->host) >= mpl) {
+                    storage_.drop_queued_for_host(item->host);
+                    release_pin();
+                }
             }
             release_pin();
         });

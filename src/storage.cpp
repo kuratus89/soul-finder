@@ -319,6 +319,18 @@ void Storage::preload_caches_locked() {
             sqlite3_finalize(stmt);
         }
     }
+
+    // 4. Load per-host crawled page counts for O(1) page-limit checks
+    host_crawled_counts_.clear();
+    {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT host, COUNT(*) FROM sites GROUP BY host;", -1, &stmt, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                host_crawled_counts_[col_text(stmt, 0)] = sqlite3_column_int(stmt, 1);
+            }
+            sqlite3_finalize(stmt);
+        }
+    }
 }
 
 bool Storage::enqueue_url(const std::string& url,
@@ -591,6 +603,27 @@ size_t Storage::queue_size() {
     return total;
 }
 
+int Storage::get_host_crawled_count(const std::string& host) {
+    std::lock_guard<std::mutex> mlk(mem_mu_);
+    auto it = host_crawled_counts_.find(host);
+    return (it == host_crawled_counts_.end()) ? 0 : it->second;
+}
+
+void Storage::drop_queued_for_host(const std::string& host) {
+    {
+        std::lock_guard<std::mutex> mlk(mem_mu_);
+        host_queues_.erase(host);
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    const char* sql = "UPDATE crawl_queue SET state='done', updated_at=datetime('now') WHERE host=? AND state='queued';";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, host.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+    }
+}
+
 int64_t Storage::upsert_site(const SiteRecord& site) {
     std::lock_guard<std::mutex> lock(mu_);
     const char* sql = R"SQL(
@@ -642,6 +675,19 @@ int64_t Storage::upsert_site(const SiteRecord& site) {
         id = sqlite3_column_int64(stmt, 0);
     }
     sqlite3_finalize(stmt);
+
+    // Refresh per-host crawled page count in RAM
+    const char* csql = "SELECT COUNT(*) FROM sites WHERE host = ?;";
+    sqlite3_stmt* cstmt = nullptr;
+    if (sqlite3_prepare_v2(db_, csql, -1, &cstmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(cstmt, 1, site.host.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(cstmt) == SQLITE_ROW) {
+            int cnt = sqlite3_column_int(cstmt, 0);
+            std::lock_guard<std::mutex> mlk(mem_mu_);
+            host_crawled_counts_[site.host] = cnt;
+        }
+        sqlite3_finalize(cstmt);
+    }
     return id;
 }
 

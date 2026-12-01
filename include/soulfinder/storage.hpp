@@ -120,6 +120,8 @@ public:
     void mark_queue_failed(int64_t queue_id, bool requeue = false);
     void reset_stuck_in_progress();
     size_t queue_size();
+    int get_host_crawled_count(const std::string& host);
+    void drop_queued_for_host(const std::string& host);
 
     // Site inventory & uptime history
     int64_t upsert_site(const SiteRecord& site);
@@ -174,6 +176,7 @@ private:
     uint64_t next_kw_id_ = 1;
     std::unordered_set<std::string> seen_queue_urls_;
     std::unordered_map<std::string, std::deque<QueueItem>> host_queues_;
+    std::unordered_map<std::string, int> host_crawled_counts_;
 
     void init_schema();
     void preload_caches_locked();
