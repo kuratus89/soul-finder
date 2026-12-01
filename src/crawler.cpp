@@ -8,7 +8,7 @@
 namespace soulfinder {
 
 Crawler::Crawler(const Config& cfg, Storage& storage, const NetClient& net)
-    : cfg_(cfg), storage_(storage), net_(net) {}
+    : cfg_(cfg), storage_(storage), net_(net), max_depth_(cfg.max_depth) {}
 
 void Crawler::stop() {
     stop_requested_.store(true);
@@ -92,7 +92,8 @@ void Crawler::process_item(const QueueItem& item, CrawlProgressCb progress_cb) {
                 stats_.keywords_registered += static_cast<int64_t>(kw_count);
             }
 
-            if (cfg_.max_depth < 0 || item.depth < cfg_.max_depth) {
+            int md = max_depth_.load();
+            if (md < 0 || item.depth < md) {
                 for (const auto& link : page.links) {
                     auto p = parse_and_canonicalize_url(link);
                     if (!p.valid) continue;

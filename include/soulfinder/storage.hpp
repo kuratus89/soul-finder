@@ -119,6 +119,7 @@ public:
     void mark_queue_done(int64_t queue_id);
     void mark_queue_failed(int64_t queue_id, bool requeue = false);
     void reset_stuck_in_progress();
+    size_t queue_size();
 
     // Site inventory & uptime history
     int64_t upsert_site(const SiteRecord& site);

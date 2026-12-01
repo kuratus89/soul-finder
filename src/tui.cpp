@@ -270,18 +270,20 @@ int TuiApp::run() {
         getmaxyx(stdscr, max_y, max_x);
         erase();
 
-        // Header bar
+        // Header bar (Queue uses O(1) live RAM size)
+        size_t live_q = storage_.queue_size();
+        std::string depth_str = (cfg_.max_depth < 0) ? "INF" : std::to_string(cfg_.max_depth);
         attron(COLOR_PAIR(5));
         mvhline(0, 0, ' ', max_x);
-        mvprintw(0, 1, " SOULFINDER | MODE:%s | TOR:%s | CRAWL:%s(%dx) | Sites:%lld (Up:%lld .onion:%lld) | Q:%lld | KW:%lld ",
-                 cfg_.darkweb_mode ? "DARKWEB" : "NORMAL",
+        mvprintw(0, 1, " SOULFINDER | %s | TOR:%s | %s(%dx,D:%s) | Sites:%lld (.onion:%lld) | Queue:%zu | KW:%lld ",
+                 cfg_.darkweb_mode ? "DARK" : "WEB",
                  tor_up ? "UP" : "DOWN",
                  crawl_active.load() ? "RUN" : "IDLE",
                  cfg_.threads,
+                 depth_str.c_str(),
                  static_cast<long long>(st.total_sites),
-                 static_cast<long long>(st.online_sites),
                  static_cast<long long>(st.onion_sites),
-                 static_cast<long long>(st.queue_pending),
+                 live_q,
                  static_cast<long long>(st.total_keywords));
         attroff(COLOR_PAIR(5));
 
@@ -397,8 +399,8 @@ int TuiApp::run() {
         // Footer
         mvhline(max_y - 3, 0, ACS_HLINE, max_x);
         attron(COLOR_PAIR(1));
-        mvprintw(max_y - 1, 1, "1-5:Tab  m:Mode(%s)  /:Search  e:Expand  c:Start  s:Stop  t:Threads(%d)  h:Hidden  x/i:Exp/Imp  q:Quit",
-                 cfg_.darkweb_mode ? "DARK" : "WEB", cfg_.threads);
+        mvprintw(max_y - 1, 1, "1-5:Tab  m:Mode(%s)  /:Search  e:Expand  c:Start  s:Stop  t:Threads(%d)  d:Depth(%s)  h:Hidden  x/i:Exp/Imp  q:Quit",
+                 cfg_.darkweb_mode ? "DARK" : "WEB", cfg_.threads, depth_str.c_str());
         attroff(COLOR_PAIR(1));
         refresh();
 
@@ -434,7 +436,12 @@ int TuiApp::run() {
                     apply_setting(cfg_, item.key, "");
                 } else {
                     std::string nv = prompt_input(max_y, max_x, "New value for " + item.label);
-                    if (!nv.empty()) apply_setting(cfg_, item.key, nv);
+                    if (!nv.empty()) {
+                        apply_setting(cfg_, item.key, nv);
+                        if (item.key == "max_depth" && bg_crawler) {
+                            bg_crawler->set_max_depth(cfg_.max_depth);
+                        }
+                    }
                 }
                 tor_up = NetClient(cfg_).check_tor_proxy();
             }
@@ -536,11 +543,21 @@ int TuiApp::run() {
                 push_log("[info] No crawlers currently running.");
             }
         } else if (ch == 't' || ch == 'T') {
-            std::string val = prompt_input(max_y, max_x, "Number of concurrent crawlers (1-64)");
+            std::string val = prompt_input(max_y, max_x, "Number of concurrent crawlers");
             if (!val.empty()) {
                 apply_setting(cfg_, "threads", val);
                 push_log("[config] Concurrent crawlers set to " + std::to_string(cfg_.threads) +
                          (crawl_active.load() ? " (takes effect on next Start)" : ""));
+            }
+        } else if (ch == 'd' || ch == 'D') {
+            std::string val = prompt_input(max_y, max_x, "Max crawl depth (-1=infinite, 0+=depth)");
+            if (!val.empty()) {
+                apply_setting(cfg_, "max_depth", val);
+                if (bg_crawler) {
+                    bg_crawler->set_max_depth(cfg_.max_depth);
+                }
+                push_log("[config] Max crawl depth updated LIVE to " +
+                         (cfg_.max_depth < 0 ? std::string("infinite (-1)") : std::to_string(cfg_.max_depth)));
             }
         } else if (ch == 'r' || ch == 'R') {
             active_tab = 3;

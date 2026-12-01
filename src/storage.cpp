@@ -582,6 +582,15 @@ void Storage::reset_stuck_in_progress() {
     preload_caches_locked();
 }
 
+size_t Storage::queue_size() {
+    std::lock_guard<std::mutex> mlk(mem_mu_);
+    size_t total = 0;
+    for (const auto& [h, dq] : host_queues_) {
+        total += dq.size();
+    }
+    return total;
+}
+
 int64_t Storage::upsert_site(const SiteRecord& site) {
     std::lock_guard<std::mutex> lock(mu_);
     const char* sql = R"SQL(
