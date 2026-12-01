@@ -2,7 +2,11 @@
 #include "soulfinder/parser.hpp"
 #include "soulfinder/security.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <mutex>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 
@@ -146,107 +150,145 @@ ScopeResult ScopeExpander::expand(const std::string& keywords,
     }
 
     bool tor_reachable = search_darkweb ? net_.check_tor_proxy() : false;
+    Config fast_cfg = cfg_;
+    fast_cfg.connect_timeout_sec = std::min<long>(cfg_.connect_timeout_sec, 8L);
+    fast_cfg.request_timeout_sec = std::min<long>(cfg_.request_timeout_sec, 12L);
+    NetClient fast_net(fast_cfg);
+
     std::vector<std::string> related_clearnet_pages;
     std::unordered_set<std::string> seen_related;
+    std::mutex scope_mu;
+    std::atomic<size_t> next_idx{0};
+    std::atomic<int> total_queried{0};
+    std::atomic<int> total_discovered{0};
+    std::atomic<int> total_onion{0};
 
-    for (const auto& eng : engines) {
-        if (eng.is_darkweb && !tor_reachable) {
-            emit("[skip] " + eng.name + ": Tor SOCKS5 proxy unreachable");
-            continue;
-        }
+    int n_workers = std::min<int>(8, std::max<int>(1, static_cast<int>(engines.size())));
+    std::vector<std::thread> workers;
+    workers.reserve(n_workers);
 
-        res.engines_queried++;
-        HttpResponse resp = net_.fetch(eng.url);
-        if (!resp.ok && resp.body.empty()) {
-            emit("[skip] " + eng.name + ": " + resp.status +
-                 (resp.error_msg.empty() ? "" : " (" + resp.error_msg + ")"));
-            continue;
-        }
+    for (int w = 0; w < n_workers; ++w) {
+        workers.emplace_back([&]() {
+            while (true) {
+                size_t idx = next_idx.fetch_add(1);
+                if (idx >= engines.size()) break;
+                const auto& eng = engines[idx];
 
-        ParsedUrl base = parse_and_canonicalize_url(eng.url);
-        ParsedPage page = parse_html_and_text(resp.body, base, 500);
-
-        int added = 0;
-        int added_onion = 0;
-
-        // 1. Always enqueue any validated .onion URLs discovered in results/JSON/text
-        for (const auto& ou : page.onion_urls) {
-            auto p = parse_and_canonicalize_url(ou);
-            if (!p.valid || !p.is_onion || p.host == base.host) continue;
-            if (storage_.enqueue_url(p.canonical(), p.host, true, "seed", 0, 200, "scope:" + eng.name)) {
-                added++;
-                added_onion++;
-            }
-        }
-
-        // 2. Collect clearnet result links (either queue directly in Normal Web mode, or harvest 1-hop in Darkweb mode)
-        for (const auto& raw_link : page.links) {
-            std::string unwrapped = unwrap_search_link(raw_link);
-            auto p = parse_and_canonicalize_url(unwrapped);
-            if (!p.valid || p.host == base.host || p.is_onion) continue;
-            if (is_search_engine_host(p.host)) continue;
-
-            if (include_clearnet_results) {
-                if (storage_.enqueue_url(p.canonical(), p.host, false, "seed", 0, 150, "scope:" + eng.name)) {
-                    added++;
+                if (eng.is_darkweb && !tor_reachable) {
+                    std::lock_guard<std::mutex> lk(scope_mu);
+                    emit("[skip] " + eng.name + ": Tor SOCKS5 proxy unreachable");
+                    continue;
                 }
-            }
-            if (seen_related.insert(p.canonical()).second && related_clearnet_pages.size() < 8) {
-                related_clearnet_pages.push_back(p.canonical());
-            }
-        }
 
-        // Also extract http(s) URLs from JSON API responses (Reddit/GitHub/Wikipedia)
-        if (resp.content_type.find("json") != std::string::npos || eng.name == "reddit" ||
-            eng.name == "github-repos" || eng.name == "wikipedia") {
-            size_t pos = 0;
-            while ((pos = resp.body.find("https://", pos)) != std::string::npos) {
-                size_t end = pos;
-                while (end < resp.body.size() && resp.body[end] != '"' && resp.body[end] != '\\' &&
-                       !std::isspace(static_cast<unsigned char>(resp.body[end]))) {
-                    ++end;
+                total_queried++;
+                HttpResponse resp = fast_net.fetch(eng.url);
+                if (!resp.ok && resp.body.empty()) {
+                    std::lock_guard<std::mutex> lk(scope_mu);
+                    emit("[skip] " + eng.name + ": " + resp.status +
+                         (resp.error_msg.empty() ? "" : " (" + resp.error_msg + ")"));
+                    continue;
                 }
-                std::string u = resp.body.substr(pos, end - pos);
-                auto p = parse_and_canonicalize_url(u);
-                if (p.valid && !p.is_onion && !is_search_engine_host(p.host)) {
+
+                ParsedUrl base = parse_and_canonicalize_url(eng.url);
+                ParsedPage page = parse_html_and_text(resp.body, base, 500);
+
+                int added = 0;
+                int added_onion = 0;
+
+                for (const auto& ou : page.onion_urls) {
+                    auto p = parse_and_canonicalize_url(ou);
+                    if (!p.valid || !p.is_onion || p.host == base.host) continue;
+                    if (storage_.enqueue_url(p.canonical(), p.host, true, "seed", 0, 200, "scope:" + eng.name)) {
+                        added++;
+                        added_onion++;
+                    }
+                }
+
+                std::vector<std::string> local_related;
+                for (const auto& raw_link : page.links) {
+                    std::string unwrapped = unwrap_search_link(raw_link);
+                    auto p = parse_and_canonicalize_url(unwrapped);
+                    if (!p.valid || p.host == base.host || p.is_onion) continue;
+                    if (is_search_engine_host(p.host)) continue;
+
                     if (include_clearnet_results) {
-                        if (storage_.enqueue_url(p.canonical(), p.host, false, "seed", 0, 140, "scope:" + eng.name)) {
+                        if (storage_.enqueue_url(p.canonical(), p.host, false, "seed", 0, 150, "scope:" + eng.name)) {
                             added++;
                         }
                     }
-                    if (seen_related.insert(p.canonical()).second && related_clearnet_pages.size() < 8) {
-                        related_clearnet_pages.push_back(p.canonical());
+                    local_related.push_back(p.canonical());
+                }
+
+                if (resp.content_type.find("json") != std::string::npos || eng.name == "reddit" ||
+                    eng.name == "github-repos" || eng.name == "wikipedia" ||
+                    eng.name == "hackernews" || eng.name == "qwant") {
+                    size_t pos = 0;
+                    while ((pos = resp.body.find("https://", pos)) != std::string::npos) {
+                        size_t end = pos;
+                        while (end < resp.body.size() && resp.body[end] != '"' && resp.body[end] != '\\' &&
+                               !std::isspace(static_cast<unsigned char>(resp.body[end]))) {
+                            ++end;
+                        }
+                        std::string u = resp.body.substr(pos, end - pos);
+                        auto p = parse_and_canonicalize_url(u);
+                        if (p.valid && !p.is_onion && !is_search_engine_host(p.host)) {
+                            if (include_clearnet_results) {
+                                if (storage_.enqueue_url(p.canonical(), p.host, false, "seed", 0, 140, "scope:" + eng.name)) {
+                                    added++;
+                                }
+                            }
+                            local_related.push_back(p.canonical());
+                        }
+                        pos = end;
                     }
                 }
-                pos = end;
-            }
-        }
 
-        res.urls_discovered += added;
-        res.onion_urls_discovered += added_onion;
-        emit("[ok] " + eng.name + ": +" + std::to_string(added) +
-             " queued (" + std::to_string(added_onion) + " .onion)");
+                total_discovered += added;
+                total_onion += added_onion;
+                {
+                    std::lock_guard<std::mutex> lk(scope_mu);
+                    for (const auto& r : local_related) {
+                        if (related_clearnet_pages.size() >= 8) break;
+                        if (seen_related.insert(r).second) related_clearnet_pages.push_back(r);
+                    }
+                    emit("[ok] " + eng.name + ": +" + std::to_string(added) +
+                         " queued (" + std::to_string(added_onion) + " .onion)");
+                }
+            }
+        });
+    }
+    for (auto& t : workers) {
+        if (t.joinable()) t.join();
     }
 
-    // 3. Related-Site 1-Hop Harvest: in Darkweb mode, inspect top related clearnet pages for .onion links
+    res.engines_queried = total_queried.load();
+    res.urls_discovered = total_discovered.load();
+    res.onion_urls_discovered = total_onion.load();
+
+    // 3. Related-Site 1-Hop Harvest: in Darkweb mode, inspect top related clearnet pages in parallel
     if (search_clearnet && !include_clearnet_results && !related_clearnet_pages.empty()) {
-        int harvested = 0;
+        std::atomic<int> harvested{0};
+        std::vector<std::thread> hthreads;
         for (const auto& rel_url : related_clearnet_pages) {
-            HttpResponse r = net_.fetch(rel_url);
-            if (!r.ok || r.body.empty()) continue;
-            for (const auto& ou : extract_onion_urls_from_text(r.body)) {
-                auto p = parse_and_canonicalize_url(ou);
-                if (p.valid && p.is_onion) {
-                    if (storage_.enqueue_url(p.canonical(), p.host, true, "seed", 0, 210, "scope:related-harvest", rel_url)) {
-                        harvested++;
-                        res.urls_discovered++;
-                        res.onion_urls_discovered++;
+            hthreads.emplace_back([&, rel_url]() {
+                HttpResponse r = fast_net.fetch(rel_url);
+                if (!r.ok || r.body.empty()) return;
+                for (const auto& ou : extract_onion_urls_from_text(r.body)) {
+                    auto p = parse_and_canonicalize_url(ou);
+                    if (p.valid && p.is_onion) {
+                        if (storage_.enqueue_url(p.canonical(), p.host, true, "seed", 0, 210, "scope:related-harvest", rel_url)) {
+                            harvested++;
+                        }
                     }
                 }
-            }
+            });
         }
+        for (auto& ht : hthreads) if (ht.joinable()) ht.join();
+        int h = harvested.load();
+        res.urls_discovered += h;
+        res.onion_urls_discovered += h;
         emit("[ok] related-pages harvest (" + std::to_string(related_clearnet_pages.size()) +
-             " pages): +" + std::to_string(harvested) + " .onion queued");
+             " pages): +" + std::to_string(h) + " .onion queued");
     }
 
     return res;
