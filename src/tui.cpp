@@ -45,7 +45,7 @@ std::vector<std::string> split_words(const std::string& s) {
     return out;
 }
 
-void draw_site_modal(const SiteRecord& site, const std::vector<std::string>& codes) {
+void draw_site_modal(const SiteRecord& site, const std::vector<Bytecode>& codes) {
     int max_y, max_x;
     getmaxyx(stdscr, max_y, max_x);
     int h = std::min(max_y - 4, 24);
@@ -81,10 +81,10 @@ void draw_site_modal(const SiteRecord& site, const std::vector<std::string>& cod
         std::string code_str;
         for (size_t i = 0; i < codes.size() && i < 18; ++i) {
             if (i > 0) code_str += " ";
-            code_str += codes[i];
+            code_str += bytecode_to_hex(codes[i]);
         }
         if (codes.size() > 18) code_str += " ... (+" + std::to_string(codes.size() - 18) + ")";
-        line("KW Codes (" + std::to_string(codes.size()) + ")", code_str.empty() ? "(none)" : code_str);
+        line("Bytecodes (" + std::to_string(codes.size()) + ")", code_str.empty() ? "(none)" : code_str);
     }
 
     mvwprintw(win, h - 2, 2, "Press any key to close...");
@@ -291,9 +291,9 @@ int TuiApp::run() {
             }
             int row = list_top;
             if (!search_matched_entries.empty()) {
-                std::string codes_line = "Matched Codes: ";
+                std::string codes_line = "Matched Bytecodes: ";
                 for (const auto& e : search_matched_entries) {
-                    codes_line += e.word + "->" + e.code + " (" + std::to_string(e.site_count) + ")  ";
+                    codes_line += e.word + "->" + bytecode_to_hex(e.code) + " (" + std::to_string(e.site_count) + ")  ";
                 }
                 attron(COLOR_PAIR(1));
                 mvprintw(row++, 1, "%s", sanitize_for_terminal(codes_line, static_cast<size_t>(max_x - 2)).c_str());
@@ -322,7 +322,7 @@ int TuiApp::run() {
                 const auto& k = kw_list[start + i];
                 if (start + i == selected) attron(A_REVERSE);
                 mvprintw(list_top + i, 1, "%-12s  %-32s  child_sites=%lld",
-                         k.code.c_str(),
+                         bytecode_to_hex(k.code).c_str(),
                          sanitize_for_terminal(k.word, 32).c_str(),
                          static_cast<long long>(k.site_count));
                 if (start + i == selected) attroff(A_REVERSE);

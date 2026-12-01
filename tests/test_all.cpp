@@ -54,6 +54,12 @@ void test_security() {
 }
 
 void test_keyword_registry() {
+    // Verify LEB128 varint bytecode encoding
+    assert((encode_bytecode(1) == Bytecode{0x01}));
+    assert((encode_bytecode(127) == Bytecode{0x7F}));
+    assert((encode_bytecode(128) == Bytecode{0x80, 0x01}));
+    assert(bytecode_to_hex(encode_bytecode(128)) == "0x8001");
+
     std::string db_path = "/tmp/soulfinder_test_kw.db";
     std::filesystem::remove(db_path);
 
@@ -61,12 +67,13 @@ void test_keyword_registry() {
     std::string s1 = "http://juhanurmihxlp77nkq76byazcldy2hlmovfu2epvl5ankdibsot4csyd.onion/";
     std::string s2 = "http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/";
 
-    std::string c1 = st.register_keyword(s1, "Privacy");
-    std::string c1_dup = st.register_keyword(s1, "privacy"); // Same site, same word
-    std::string c2 = st.register_keyword(s2, "privacy");     // Different site, same word
-    std::string c3 = st.register_keyword(s1, "tor");
+    Bytecode c1 = st.register_keyword(s1, "Privacy");
+    Bytecode c1_dup = st.register_keyword(s1, "privacy"); // Same site, same word
+    Bytecode c2 = st.register_keyword(s2, "privacy");     // Different site, same word
+    Bytecode c3 = st.register_keyword(s1, "tor");
 
     assert(!c1.empty());
+    assert(c1.size() == 1); // Compact 1-byte bytecode for first keyword!
     assert(c1 == c1_dup);
     assert(c1 == c2);
     assert(c3 != c1);

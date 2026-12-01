@@ -10,6 +10,29 @@
 
 namespace soulfinder {
 
+Bytecode encode_bytecode(uint64_t id) {
+    Bytecode out;
+    do {
+        uint8_t byte = static_cast<uint8_t>(id & 0x7F);
+        id >>= 7;
+        if (id != 0) byte |= 0x80;
+        out.push_back(byte);
+    } while (id != 0);
+    return out;
+}
+
+std::string bytecode_to_hex(const Bytecode& bc) {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(2 + bc.size() * 2);
+    out += "0x";
+    for (uint8_t b : bc) {
+        out.push_back(hex[(b >> 4) & 0xF]);
+        out.push_back(hex[b & 0xF]);
+    }
+    return out;
+}
+
 namespace {
 
 std::string normalize_word(const std::string& w) {
@@ -23,10 +46,12 @@ std::string normalize_word(const std::string& w) {
     return out;
 }
 
-std::string format_code(int64_t id) {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "SF-%06lld", static_cast<long long>(id));
-    return std::string(buf);
+Bytecode col_blob(sqlite3_stmt* stmt, int idx) {
+    const void* data = sqlite3_column_blob(stmt, idx);
+    int bytes = sqlite3_column_bytes(stmt, idx);
+    if (!data || bytes <= 0) return {};
+    const auto* ptr = static_cast<const uint8_t*>(data);
+    return Bytecode(ptr, ptr + bytes);
 }
 
 std::string col_text(sqlite3_stmt* stmt, int idx) {
@@ -181,28 +206,28 @@ void Storage::init_schema() {
         );
         CREATE INDEX IF NOT EXISTS idx_checks_site ON site_checks(site_id, checked_at DESC);
 
-        -- Central Keyword -> Code Registry
+        -- Central Keyword -> Binary Bytecode Registry (LEB128 varint BLOB)
         CREATE TABLE IF NOT EXISTS keyword_entries (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            code TEXT UNIQUE NOT NULL,
+            code BLOB UNIQUE NOT NULL,
             word TEXT UNIQUE NOT NULL,
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
         CREATE INDEX IF NOT EXISTS idx_kw_word ON keyword_entries(word);
 
-        -- Stores each site_url as a child of a keyword code; PK prevents duplicate keyword/code per website
+        -- Stores each site_url as a child of a binary bytecode; PK prevents duplicate bytecode/keyword per website
         CREATE TABLE IF NOT EXISTS keyword_children (
-            code TEXT NOT NULL REFERENCES keyword_entries(code) ON DELETE CASCADE,
+            code BLOB NOT NULL REFERENCES keyword_entries(code) ON DELETE CASCADE,
             site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
             site_url TEXT NOT NULL,
             PRIMARY KEY (code, site_id)
         );
         CREATE INDEX IF NOT EXISTS idx_kw_children_site ON keyword_children(site_id);
 
-        -- Stores ONLY codes (never raw keywords) for each website
+        -- Stores ONLY binary bytecodes (never raw keywords) for each website
         CREATE TABLE IF NOT EXISTS site_keyword_codes (
             site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
-            code TEXT NOT NULL REFERENCES keyword_entries(code) ON DELETE CASCADE,
+            code BLOB NOT NULL REFERENCES keyword_entries(code) ON DELETE CASCADE,
             PRIMARY KEY (site_id, code)
         );
     )SQL");
@@ -500,41 +525,43 @@ int64_t Storage::ensure_site_stub_locked(const std::string& site_url) {
     return id;
 }
 
-std::string Storage::register_keyword_locked(int64_t site_id,
-                                             const std::string& site_url,
-                                             const std::string& normalized_word) {
-    if (normalized_word.empty()) return "";
+Bytecode Storage::register_keyword_locked(int64_t site_id,
+                                          const std::string& site_url,
+                                          const std::string& normalized_word) {
+    if (normalized_word.empty()) return {};
 
-    std::string code;
+    Bytecode code;
     // 1. Check if word already exists in keyword_entries
     const char* sel = "SELECT code FROM keyword_entries WHERE word = ? LIMIT 1;";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, sel, -1, &stmt, nullptr) == SQLITE_OK) {
         sqlite3_bind_text(stmt, 1, normalized_word.c_str(), -1, SQLITE_TRANSIENT);
         if (sqlite3_step(stmt) == SQLITE_ROW) {
-            code = col_text(stmt, 0);
+            code = col_blob(stmt, 0);
         }
         sqlite3_finalize(stmt);
     }
 
-    // 2. If not, create a new unique code and insert into keyword_entries
+    // 2. If not, create a new compact binary LEB128 bytecode and insert into keyword_entries
     if (code.empty()) {
-        const char* ins_tmp = "INSERT INTO keyword_entries (code, word) VALUES ('__pending__', ?) RETURNING id;";
+        static constexpr uint8_t pending_marker[1] = {0x00};
+        const char* ins_tmp = "INSERT INTO keyword_entries (code, word) VALUES (?, ?) RETURNING id;";
         sqlite3_stmt* istmt = nullptr;
         int64_t kw_id = 0;
         if (sqlite3_prepare_v2(db_, ins_tmp, -1, &istmt, nullptr) == SQLITE_OK) {
-            sqlite3_bind_text(istmt, 1, normalized_word.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_blob(istmt, 1, pending_marker, 1, SQLITE_STATIC);
+            sqlite3_bind_text(istmt, 2, normalized_word.c_str(), -1, SQLITE_TRANSIENT);
             if (sqlite3_step(istmt) == SQLITE_ROW) {
                 kw_id = sqlite3_column_int64(istmt, 0);
             }
             sqlite3_finalize(istmt);
         }
         if (kw_id > 0) {
-            code = format_code(kw_id);
+            code = encode_bytecode(static_cast<uint64_t>(kw_id));
             const char* upd = "UPDATE keyword_entries SET code = ? WHERE id = ?;";
             sqlite3_stmt* ustmt = nullptr;
             if (sqlite3_prepare_v2(db_, upd, -1, &ustmt, nullptr) == SQLITE_OK) {
-                sqlite3_bind_text(ustmt, 1, code.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_blob(ustmt, 1, code.data(), static_cast<int>(code.size()), SQLITE_TRANSIENT);
                 sqlite3_bind_int64(ustmt, 2, kw_id);
                 sqlite3_step(ustmt);
                 sqlite3_finalize(ustmt);
@@ -542,25 +569,25 @@ std::string Storage::register_keyword_locked(int64_t site_id,
         }
     }
 
-    if (code.empty()) return "";
+    if (code.empty()) return {};
 
-    // 3. Store site_url as child of that code (PRIMARY KEY (code, site_id) prevents duplicates)
+    // 3. Store site_url as child of that bytecode (PRIMARY KEY (code, site_id) prevents duplicates)
     const char* ins_child = "INSERT OR IGNORE INTO keyword_children (code, site_id, site_url) VALUES (?, ?, ?);";
     sqlite3_stmt* cstmt = nullptr;
     if (sqlite3_prepare_v2(db_, ins_child, -1, &cstmt, nullptr) == SQLITE_OK) {
-        sqlite3_bind_text(cstmt, 1, code.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_blob(cstmt, 1, code.data(), static_cast<int>(code.size()), SQLITE_TRANSIENT);
         sqlite3_bind_int64(cstmt, 2, site_id);
         sqlite3_bind_text(cstmt, 3, site_url.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_step(cstmt);
         sqlite3_finalize(cstmt);
     }
 
-    // 4. Store ONLY the code on the site (never raw keywords)
+    // 4. Store ONLY the binary bytecode on the site (never raw keywords)
     const char* ins_sc = "INSERT OR IGNORE INTO site_keyword_codes (site_id, code) VALUES (?, ?);";
     sqlite3_stmt* sstmt = nullptr;
     if (sqlite3_prepare_v2(db_, ins_sc, -1, &sstmt, nullptr) == SQLITE_OK) {
         sqlite3_bind_int64(sstmt, 1, site_id);
-        sqlite3_bind_text(sstmt, 2, code.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_blob(sstmt, 2, code.data(), static_cast<int>(code.size()), SQLITE_TRANSIENT);
         sqlite3_step(sstmt);
         sqlite3_finalize(sstmt);
     }
@@ -568,15 +595,15 @@ std::string Storage::register_keyword_locked(int64_t site_id,
     return code;
 }
 
-std::string Storage::register_keyword(const std::string& site_url, const std::string& keyword) {
+Bytecode Storage::register_keyword(const std::string& site_url, const std::string& keyword) {
     std::string word = normalize_word(keyword);
-    if (word.empty()) return "";
+    if (word.empty()) return {};
 
     std::lock_guard<std::mutex> lock(mu_);
     exec_sql("BEGIN IMMEDIATE;");
     try {
         int64_t site_id = ensure_site_stub_locked(site_url);
-        std::string code = register_keyword_locked(site_id, site_url, word);
+        Bytecode code = register_keyword_locked(site_id, site_url, word);
         exec_sql("COMMIT;");
         return code;
     } catch (...) {
@@ -585,9 +612,9 @@ std::string Storage::register_keyword(const std::string& site_url, const std::st
     }
 }
 
-std::vector<std::string> Storage::register_keywords_batch(const std::string& site_url,
-                                                          const std::vector<std::string>& keywords) {
-    std::vector<std::string> codes;
+std::vector<Bytecode> Storage::register_keywords_batch(const std::string& site_url,
+                                                       const std::vector<std::string>& keywords) {
+    std::vector<Bytecode> codes;
     codes.reserve(keywords.size());
     if (keywords.empty()) return codes;
 
@@ -598,7 +625,7 @@ std::vector<std::string> Storage::register_keywords_batch(const std::string& sit
         for (const auto& kw : keywords) {
             std::string word = normalize_word(kw);
             if (word.empty()) continue;
-            std::string c = register_keyword_locked(site_id, site_url, word);
+            Bytecode c = register_keyword_locked(site_id, site_url, word);
             if (!c.empty()) codes.push_back(std::move(c));
         }
         exec_sql("COMMIT;");
@@ -609,16 +636,16 @@ std::vector<std::string> Storage::register_keywords_batch(const std::string& sit
     return codes;
 }
 
-std::vector<std::string> Storage::get_site_codes(int64_t site_id, int limit) {
+std::vector<Bytecode> Storage::get_site_codes(int64_t site_id, int limit) {
     std::lock_guard<std::mutex> lock(mu_);
-    const char* sql = "SELECT code FROM site_keyword_codes WHERE site_id = ? ORDER BY code ASC LIMIT ?;";
+    const char* sql = "SELECT code FROM site_keyword_codes WHERE site_id = ? ORDER BY length(code) ASC, code ASC LIMIT ?;";
     sqlite3_stmt* stmt = nullptr;
-    std::vector<std::string> out;
+    std::vector<Bytecode> out;
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
     sqlite3_bind_int64(stmt, 1, site_id);
     sqlite3_bind_int(stmt, 2, limit);
     while (sqlite3_step(stmt) == SQLITE_ROW) {
-        out.push_back(col_text(stmt, 0));
+        out.push_back(col_blob(stmt, 0));
     }
     sqlite3_finalize(stmt);
     return out;
@@ -642,7 +669,7 @@ std::optional<KeywordEntry> Storage::lookup_word(const std::string& word) {
     std::optional<KeywordEntry> res;
     if (sqlite3_step(stmt) == SQLITE_ROW) {
         KeywordEntry e;
-        e.code = col_text(stmt, 0);
+        e.code = col_blob(stmt, 0);
         e.word = col_text(stmt, 1);
         e.site_count = sqlite3_column_int64(stmt, 2);
         res = e;
@@ -721,7 +748,7 @@ std::vector<KeywordEntry> Storage::list_top_keywords(int limit) {
     sqlite3_bind_int(stmt, 1, limit);
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         KeywordEntry e;
-        e.code = col_text(stmt, 0);
+        e.code = col_blob(stmt, 0);
         e.word = col_text(stmt, 1);
         e.site_count = sqlite3_column_int64(stmt, 2);
         out.push_back(std::move(e));
@@ -829,7 +856,7 @@ bool Storage::export_json(const std::string& out_path) {
             << "      \"keyword_codes\": [";
         for (size_t j = 0; j < codes.size(); ++j) {
             if (j > 0) ofs << ", ";
-            ofs << "\"" << json_escape(codes[j]) << "\"";
+            ofs << "\"" << bytecode_to_hex(codes[j]) << "\"";
         }
         ofs << "],\n      \"words\": [";
         for (size_t j = 0; j < words.size(); ++j) {

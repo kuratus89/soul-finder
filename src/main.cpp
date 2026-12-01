@@ -198,10 +198,10 @@ int main(int argc, char** argv) {
 
         for (const auto& word : words) {
             if (auto e = storage.lookup_word(word)) {
-                std::cout << "Code: " << e->word << " -> " << e->code
-                          << " (" << e->site_count << " sites)\n";
+                std::cout << "Bytecode: " << e->word << " -> " << bytecode_to_hex(e->code)
+                          << " (" << e->code.size() << "B, " << e->site_count << " sites)\n";
             } else {
-                std::cout << "Code: " << word << " -> (not indexed)\n";
+                std::cout << "Bytecode: " << word << " -> (not indexed)\n";
             }
         }
         auto sites = storage.search_keywords(words, match_all, 100);
@@ -254,10 +254,10 @@ int main(int argc, char** argv) {
                   << "Onion-Loc    : " << sanitize_for_terminal(site->onion_location, 256) << "\n"
                   << "Source       : " << site->discovery_source << " (depth " << site->depth << ")\n"
                   << "Artifacts    : " << site->artifacts_json << "\n"
-                  << "Keyword Codes (" << codes.size() << "): ";
+                  << "Bytecodes (" << codes.size() << "): ";
         for (size_t i = 0; i < codes.size(); ++i) {
             if (i > 0) std::cout << ", ";
-            std::cout << codes[i];
+            std::cout << bytecode_to_hex(codes[i]);
         }
         std::cout << "\n";
         return 0;

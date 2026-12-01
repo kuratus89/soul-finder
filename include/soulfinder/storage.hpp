@@ -46,8 +46,16 @@ struct QueueItem {
     int attempts = 0;
 };
 
+using Bytecode = std::vector<uint8_t>;
+
+// Encode a 1-based keyword ID into compact LEB128 varint bytecode (1-4 bytes).
+Bytecode encode_bytecode(uint64_t id);
+
+// Format raw binary bytecode as compact hex string for display/JSON (e.g. "0x01", "0x8001").
+std::string bytecode_to_hex(const Bytecode& bc);
+
 struct KeywordEntry {
-    std::string code;
+    Bytecode code;
     std::string word;
     int64_t site_count = 0;
 };
@@ -106,18 +114,18 @@ public:
                                        int offset = 0);
     std::vector<std::string> get_known_onion_hosts(int limit = 500);
 
-    // Keyword-to-Code System
+    // Keyword-to-Bytecode System
     // Given site_url and keyword:
     // 1. Checks if keyword already has an entry in keyword_entries.
-    // 2. If not, creates a new unique code and stores it.
-    // 3. Stores site_url as a child of that code (no duplicate code/keyword per site).
-    // 4. Stores ONLY the code in site_keyword_codes for that site.
-    // 5. Returns the code.
-    std::string register_keyword(const std::string& site_url, const std::string& keyword);
-    std::vector<std::string> register_keywords_batch(const std::string& site_url,
-                                                     const std::vector<std::string>& keywords);
+    // 2. If not, creates a new compact binary LEB128 bytecode (BLOB) and stores it.
+    // 3. Stores site_url as a child of that bytecode (no duplicate bytecode/keyword per site).
+    // 4. Stores ONLY the binary bytecode in site_keyword_codes for that site.
+    // 5. Returns the binary Bytecode (std::vector<uint8_t>).
+    Bytecode register_keyword(const std::string& site_url, const std::string& keyword);
+    std::vector<Bytecode> register_keywords_batch(const std::string& site_url,
+                                                  const std::vector<std::string>& keywords);
 
-    std::vector<std::string> get_site_codes(int64_t site_id, int limit = 200);
+    std::vector<Bytecode> get_site_codes(int64_t site_id, int limit = 200);
     std::optional<KeywordEntry> lookup_word(const std::string& word);
     std::vector<SiteRecord> search_keywords(const std::vector<std::string>& words,
                                             bool match_all = true,
@@ -136,9 +144,9 @@ private:
     void init_schema();
     void exec_sql(const char* sql);
     int64_t ensure_site_stub_locked(const std::string& site_url);
-    std::string register_keyword_locked(int64_t site_id,
-                                        const std::string& site_url,
-                                        const std::string& normalized_word);
+    Bytecode register_keyword_locked(int64_t site_id,
+                                     const std::string& site_url,
+                                     const std::string& normalized_word);
 };
 
 } // namespace soulfinder
