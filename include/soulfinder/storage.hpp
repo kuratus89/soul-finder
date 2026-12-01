@@ -149,7 +149,9 @@ public:
 
 private:
     sqlite3* db_ = nullptr;
+    sqlite3* read_db_ = nullptr; // Dedicated WAL read connection (never blocks on writer mu_)
     std::mutex mu_;
+    std::mutex read_mu_;
 
     void init_schema();
     void exec_sql(const char* sql);

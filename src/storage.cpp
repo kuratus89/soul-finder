@@ -126,9 +126,20 @@ Storage::Storage(const std::string& db_path) {
     ::chmod(db_path.c_str(), 0600);
     sqlite3_busy_timeout(db_, 5000);
     init_schema();
+
+    if (sqlite3_open_v2(db_path.c_str(), &read_db_,
+                        SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr) == SQLITE_OK) {
+        sqlite3_busy_timeout(read_db_, 2000);
+    } else {
+        read_db_ = nullptr;
+    }
 }
 
 Storage::~Storage() {
+    if (read_db_) {
+        sqlite3_close(read_db_);
+        read_db_ = nullptr;
+    }
     if (db_) {
         sqlite3_close(db_);
         db_ = nullptr;
@@ -511,7 +522,8 @@ std::vector<SiteRecord> Storage::list_sites(const std::string& status_filter,
                                             bool onion_only,
                                             int limit,
                                             int offset) {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(read_mu_);
+    sqlite3* rdb = read_db_ ? read_db_ : db_;
     std::string sql = R"SQL(
         SELECT id, url, host, is_onion, status, http_code, latency_ms, title,
                meta_description, server_header, onion_location, content_type,
@@ -529,7 +541,7 @@ std::vector<SiteRecord> Storage::list_sites(const std::string& status_filter,
 
     sqlite3_stmt* stmt = nullptr;
     std::vector<SiteRecord> out;
-    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return out;
+    if (sqlite3_prepare_v2(rdb, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return out;
     int idx = 1;
     if (!status_filter.empty() && status_filter != "all") {
         sqlite3_bind_text(stmt, idx++, status_filter.c_str(), -1, SQLITE_TRANSIENT);
@@ -547,7 +559,8 @@ std::vector<SiteRecord> Storage::list_unique_sites(const std::string& status_fil
                                                    bool onion_only,
                                                    int limit,
                                                    int offset) {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(read_mu_);
+    sqlite3* rdb = read_db_ ? read_db_ : db_;
     std::string where_clause = " WHERE 1=1 ";
     if (!status_filter.empty() && status_filter != "all") {
         where_clause += " AND status = ? ";
@@ -582,7 +595,7 @@ std::vector<SiteRecord> Storage::list_unique_sites(const std::string& status_fil
 
     sqlite3_stmt* stmt = nullptr;
     std::vector<SiteRecord> out;
-    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return out;
+    if (sqlite3_prepare_v2(rdb, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return out;
     int idx = 1;
     if (!status_filter.empty() && status_filter != "all") {
         sqlite3_bind_text(stmt, idx++, status_filter.c_str(), -1, SQLITE_TRANSIENT);
@@ -739,16 +752,86 @@ std::vector<Bytecode> Storage::register_keywords_batch(const std::string& site_u
 
     std::lock_guard<std::mutex> lock(mu_);
     exec_sql("BEGIN IMMEDIATE;");
+    sqlite3_stmt* sel_stmt = nullptr;
+    sqlite3_stmt* ins_stmt = nullptr;
+    sqlite3_stmt* upd_stmt = nullptr;
+    sqlite3_stmt* child_stmt = nullptr;
+    sqlite3_stmt* sc_stmt = nullptr;
     try {
         int64_t site_id = ensure_site_stub_locked(site_url);
+
+        sqlite3_prepare_v2(db_, "SELECT code FROM keyword_entries WHERE word = ? LIMIT 1;", -1, &sel_stmt, nullptr);
+        sqlite3_prepare_v2(db_, "INSERT INTO keyword_entries (code, word) VALUES (?, ?) RETURNING id;", -1, &ins_stmt, nullptr);
+        sqlite3_prepare_v2(db_, "UPDATE keyword_entries SET code = ? WHERE id = ?;", -1, &upd_stmt, nullptr);
+        sqlite3_prepare_v2(db_, "INSERT OR IGNORE INTO keyword_children (code, site_id, site_url) VALUES (?, ?, ?);", -1, &child_stmt, nullptr);
+        sqlite3_prepare_v2(db_, "INSERT OR IGNORE INTO site_keyword_codes (site_id, code) VALUES (?, ?);", -1, &sc_stmt, nullptr);
+
+        static constexpr uint8_t pending_marker[1] = {0x00};
         for (const auto& kw : keywords) {
             std::string word = normalize_word(kw);
             if (word.empty()) continue;
-            Bytecode c = register_keyword_locked(site_id, site_url, word);
-            if (!c.empty()) codes.push_back(std::move(c));
+
+            Bytecode code;
+            if (sel_stmt) {
+                sqlite3_reset(sel_stmt);
+                sqlite3_clear_bindings(sel_stmt);
+                sqlite3_bind_text(sel_stmt, 1, word.c_str(), -1, SQLITE_STATIC);
+                if (sqlite3_step(sel_stmt) == SQLITE_ROW) {
+                    code = col_blob(sel_stmt, 0);
+                }
+            }
+
+            if (code.empty() && ins_stmt && upd_stmt) {
+                sqlite3_reset(ins_stmt);
+                sqlite3_clear_bindings(ins_stmt);
+                sqlite3_bind_blob(ins_stmt, 1, pending_marker, 1, SQLITE_STATIC);
+                sqlite3_bind_text(ins_stmt, 2, word.c_str(), -1, SQLITE_STATIC);
+                int64_t kw_id = 0;
+                if (sqlite3_step(ins_stmt) == SQLITE_ROW) {
+                    kw_id = sqlite3_column_int64(ins_stmt, 0);
+                }
+                if (kw_id > 0) {
+                    code = encode_bytecode(static_cast<uint64_t>(kw_id));
+                    sqlite3_reset(upd_stmt);
+                    sqlite3_clear_bindings(upd_stmt);
+                    sqlite3_bind_blob(upd_stmt, 1, code.data(), static_cast<int>(code.size()), SQLITE_STATIC);
+                    sqlite3_bind_int64(upd_stmt, 2, kw_id);
+                    sqlite3_step(upd_stmt);
+                }
+            }
+
+            if (code.empty()) continue;
+
+            if (child_stmt) {
+                sqlite3_reset(child_stmt);
+                sqlite3_clear_bindings(child_stmt);
+                sqlite3_bind_blob(child_stmt, 1, code.data(), static_cast<int>(code.size()), SQLITE_STATIC);
+                sqlite3_bind_int64(child_stmt, 2, site_id);
+                sqlite3_bind_text(child_stmt, 3, site_url.c_str(), -1, SQLITE_STATIC);
+                sqlite3_step(child_stmt);
+            }
+            if (sc_stmt) {
+                sqlite3_reset(sc_stmt);
+                sqlite3_clear_bindings(sc_stmt);
+                sqlite3_bind_int64(sc_stmt, 1, site_id);
+                sqlite3_bind_blob(sc_stmt, 2, code.data(), static_cast<int>(code.size()), SQLITE_STATIC);
+                sqlite3_step(sc_stmt);
+            }
+            codes.push_back(std::move(code));
         }
+
+        if (sel_stmt) sqlite3_finalize(sel_stmt);
+        if (ins_stmt) sqlite3_finalize(ins_stmt);
+        if (upd_stmt) sqlite3_finalize(upd_stmt);
+        if (child_stmt) sqlite3_finalize(child_stmt);
+        if (sc_stmt) sqlite3_finalize(sc_stmt);
         exec_sql("COMMIT;");
     } catch (...) {
+        if (sel_stmt) sqlite3_finalize(sel_stmt);
+        if (ins_stmt) sqlite3_finalize(ins_stmt);
+        if (upd_stmt) sqlite3_finalize(upd_stmt);
+        if (child_stmt) sqlite3_finalize(child_stmt);
+        if (sc_stmt) sqlite3_finalize(sc_stmt);
         exec_sql("ROLLBACK;");
         throw;
     }
@@ -756,11 +839,12 @@ std::vector<Bytecode> Storage::register_keywords_batch(const std::string& site_u
 }
 
 std::vector<Bytecode> Storage::get_site_codes(int64_t site_id, int limit) {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(read_mu_);
+    sqlite3* rdb = read_db_ ? read_db_ : db_;
     const char* sql = "SELECT code FROM site_keyword_codes WHERE site_id = ? ORDER BY length(code) ASC, code ASC LIMIT ?;";
     sqlite3_stmt* stmt = nullptr;
     std::vector<Bytecode> out;
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+    if (sqlite3_prepare_v2(rdb, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
     sqlite3_bind_int64(stmt, 1, site_id);
     sqlite3_bind_int(stmt, 2, limit);
     while (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -771,7 +855,8 @@ std::vector<Bytecode> Storage::get_site_codes(int64_t site_id, int limit) {
 }
 
 std::vector<Bytecode> Storage::get_host_codes(const std::string& host, int limit) {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(read_mu_);
+    sqlite3* rdb = read_db_ ? read_db_ : db_;
     const char* sql = R"SQL(
         SELECT DISTINCT skc.code
         FROM site_keyword_codes skc
@@ -782,7 +867,7 @@ std::vector<Bytecode> Storage::get_host_codes(const std::string& host, int limit
     )SQL";
     sqlite3_stmt* stmt = nullptr;
     std::vector<Bytecode> out;
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+    if (sqlite3_prepare_v2(rdb, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
     sqlite3_bind_text(stmt, 1, host.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 2, limit);
     while (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -795,7 +880,8 @@ std::vector<Bytecode> Storage::get_host_codes(const std::string& host, int limit
 std::optional<KeywordEntry> Storage::lookup_word(const std::string& word) {
     std::string norm = normalize_word(word);
     if (norm.empty()) return std::nullopt;
-    std::lock_guard<std::mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(read_mu_);
+    sqlite3* rdb = read_db_ ? read_db_ : db_;
     const char* sql = R"SQL(
         SELECT ke.code, ke.word, COUNT(kc.site_id)
         FROM keyword_entries ke
@@ -805,7 +891,7 @@ std::optional<KeywordEntry> Storage::lookup_word(const std::string& word) {
         LIMIT 1;
     )SQL";
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return std::nullopt;
+    if (sqlite3_prepare_v2(rdb, sql, -1, &stmt, nullptr) != SQLITE_OK) return std::nullopt;
     sqlite3_bind_text(stmt, 1, norm.c_str(), -1, SQLITE_TRANSIENT);
     std::optional<KeywordEntry> res;
     if (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -832,7 +918,8 @@ std::vector<SiteRecord> Storage::search_keywords(const std::vector<std::string>&
     std::vector<SiteRecord> out;
     if (norm_words.empty()) return out;
 
-    std::lock_guard<std::mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(read_mu_);
+    sqlite3* rdb = read_db_ ? read_db_ : db_;
     std::string placeholders;
     for (size_t i = 0; i < norm_words.size(); ++i) {
         if (i > 0) placeholders += ",";
@@ -860,7 +947,7 @@ std::vector<SiteRecord> Storage::search_keywords(const std::vector<std::string>&
     sql += " ORDER BY (SUM(CASE WHEN s.status='online' THEN 1 ELSE 0 END) > 0) DESC, COUNT(DISTINCT ke.code) DESC, MIN(s.id) DESC LIMIT ?;";
 
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return out;
+    if (sqlite3_prepare_v2(rdb, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return out;
     int idx = 1;
     for (const auto& w : norm_words) {
         sqlite3_bind_text(stmt, idx++, w.c_str(), -1, SQLITE_TRANSIENT);
@@ -880,7 +967,8 @@ std::vector<SiteRecord> Storage::search_keywords(const std::vector<std::string>&
 }
 
 std::vector<KeywordEntry> Storage::list_top_keywords(int limit) {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(read_mu_);
+    sqlite3* rdb = read_db_ ? read_db_ : db_;
     const char* sql = R"SQL(
         SELECT ke.code, ke.word, COUNT(kc.site_id) AS cnt
         FROM keyword_entries ke
@@ -891,7 +979,7 @@ std::vector<KeywordEntry> Storage::list_top_keywords(int limit) {
     )SQL";
     sqlite3_stmt* stmt = nullptr;
     std::vector<KeywordEntry> out;
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+    if (sqlite3_prepare_v2(rdb, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
     sqlite3_bind_int(stmt, 1, limit);
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         KeywordEntry e;
@@ -905,12 +993,13 @@ std::vector<KeywordEntry> Storage::list_top_keywords(int limit) {
 }
 
 Stats Storage::get_stats() {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::lock_guard<std::mutex> lock(read_mu_);
+    sqlite3* rdb = read_db_ ? read_db_ : db_;
     Stats st;
-    auto query_int = [this](const char* sql) -> int64_t {
+    auto query_int = [rdb](const char* sql) -> int64_t {
         sqlite3_stmt* stmt = nullptr;
         int64_t val = 0;
-        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+        if (sqlite3_prepare_v2(rdb, sql, -1, &stmt, nullptr) == SQLITE_OK) {
             if (sqlite3_step(stmt) == SQLITE_ROW) val = sqlite3_column_int64(stmt, 0);
             sqlite3_finalize(stmt);
         }
