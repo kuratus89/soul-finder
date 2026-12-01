@@ -199,11 +199,17 @@ int TuiApp::run() {
     std::unique_ptr<Crawler> bg_crawler;
     std::thread bg_thread;
 
+    std::atomic<bool> expand_active{false};
+    std::thread expand_thread;
+
     auto join_bg_if_done = [&]() {
         if (!crawl_active.load() && bg_thread.joinable()) {
             bg_thread.join();
             bg_crawler.reset();
             bg_net.reset();
+        }
+        if (!expand_active.load() && expand_thread.joinable()) {
+            expand_thread.join();
         }
     };
 
@@ -217,6 +223,10 @@ int TuiApp::run() {
             bg_net.reset();
             crawl_active.store(false);
         }
+        if (wait_join && expand_thread.joinable()) {
+            expand_thread.join();
+            expand_active.store(false);
+        }
     };
 
     bool tor_up = NetClient(cfg_).check_tor_proxy();
@@ -224,7 +234,7 @@ int TuiApp::run() {
 
     while (running) {
         join_bg_if_done();
-        timeout(crawl_active.load() ? 400 : -1);
+        timeout((crawl_active.load() || expand_active.load()) ? 400 : -1);
 
         int max_y, max_x;
         getmaxyx(stdscr, max_y, max_x);
@@ -385,7 +395,7 @@ int TuiApp::run() {
             selected++;
         } else if (ch == KEY_UP || ch == 'k') {
             selected = std::max(0, selected - 1);
-        } else if (ch == 'f' && active_tab == 0) {
+        } else if ((ch == 'f' || ch == 'F') && active_tab == 0) {
             filter_idx = (filter_idx + 1) % 4;
             selected = 0;
         } else if (ch == '\n' || ch == KEY_ENTER || ch == ' ') {
@@ -423,32 +433,54 @@ int TuiApp::run() {
             push_log(std::string("[mode] Switched to ") +
                      (cfg_.darkweb_mode ? "DARKWEB (.onion focus; Stage 1 uses normal+darkweb to find .onion)"
                                         : "NORMAL WEB (clearnet focus)"));
-        } else if (ch == 'e') {
-            std::string kw = prompt_input(max_y, max_x, "Stage 1 Keywords (searches all engines & related sites)");
-            if (!kw.empty()) {
+        } else if (ch == 'e' || ch == 'E') {
+            if (expand_active.load()) {
                 active_tab = 3;
-                push_log("Running Stage 1 (" + std::string(cfg_.darkweb_mode ? "DARKWEB" : "NORMAL WEB") +
-                         ") for: " + kw + " ...");
-                NetClient net(cfg_);
-                ScopeExpander expander(cfg_, storage_, net);
-                auto res = expander.expand(kw, true, cfg_.darkweb_mode, cfg_.include_clearnet_in_expand,
-                                           [&](const std::string& m) { push_log(m); });
-                push_log("Queued +" + std::to_string(res.urls_discovered) + " new URLs (" +
-                         std::to_string(res.onion_urls_discovered) + " .onion).");
-                tor_up = net.check_tor_proxy();
+                push_log("[info] Stage 1 / Hidden Discovery is already running...");
+            } else {
+                std::string kw = prompt_input(max_y, max_x, "Stage 1 Keywords (searches all engines & related sites)");
+                if (!kw.empty()) {
+                    join_bg_if_done();
+                    active_tab = 3;
+                    push_log("Running Stage 1 (" + std::string(cfg_.darkweb_mode ? "DARKWEB" : "NORMAL WEB") +
+                             ") for: " + kw + " ...");
+                    expand_active.store(true);
+                    Config cfg_copy = cfg_;
+                    expand_thread = std::thread([&, cfg_copy, kw]() {
+                        NetClient net(cfg_copy);
+                        ScopeExpander expander(cfg_copy, storage_, net);
+                        auto res = expander.expand(kw, true, cfg_copy.darkweb_mode, cfg_copy.include_clearnet_in_expand,
+                                                   [&](const std::string& m) { push_log(m); });
+                        push_log("Queued +" + std::to_string(res.urls_discovered) + " new URLs (" +
+                                 std::to_string(res.onion_urls_discovered) + " .onion).");
+                        expand_active.store(false);
+                    });
+                }
             }
-        } else if (ch == 'h') {
-            std::string kw = prompt_input(max_y, max_x, "Hidden Discovery filter (optional)");
-            active_tab = 3;
-            NetClient net(cfg_);
-            HiddenDiscoverer hd(cfg_, storage_, net);
-            auto r1 = hd.mine_ct_logs(kw);
-            auto r2 = hd.mine_osint_leaks(kw);
-            auto r3 = hd.probe_known_onion_ports(10);
-            for (const auto& l : r1.logs) push_log(l);
-            for (const auto& l : r2.logs) push_log(l);
-            for (const auto& l : r3.logs) push_log(l);
-        } else if (ch == 'c') {
+        } else if (ch == 'h' || ch == 'H') {
+            if (expand_active.load()) {
+                active_tab = 3;
+                push_log("[info] Stage 1 / Hidden Discovery is already running...");
+            } else {
+                std::string kw = prompt_input(max_y, max_x, "Hidden Discovery filter (optional)");
+                join_bg_if_done();
+                active_tab = 3;
+                push_log("Running Hidden Discovery (CT logs, OSINT, port probes)...");
+                expand_active.store(true);
+                Config cfg_copy = cfg_;
+                expand_thread = std::thread([&, cfg_copy, kw]() {
+                    NetClient net(cfg_copy);
+                    HiddenDiscoverer hd(cfg_copy, storage_, net);
+                    auto r1 = hd.mine_ct_logs(kw);
+                    for (const auto& l : r1.logs) push_log(l);
+                    auto r2 = hd.mine_osint_leaks(kw);
+                    for (const auto& l : r2.logs) push_log(l);
+                    auto r3 = hd.probe_known_onion_ports(10);
+                    for (const auto& l : r3.logs) push_log(l);
+                    expand_active.store(false);
+                });
+            }
+        } else if (ch == 'c' || ch == 'C') {
             active_tab = 3;
             if (crawl_active.load()) {
                 push_log("[info] Crawlers already running (" + std::to_string(cfg_.threads) + " threads). Press 's' to stop.");
@@ -472,7 +504,7 @@ int TuiApp::run() {
                     crawl_active.store(false);
                 });
             }
-        } else if (ch == 's') {
+        } else if (ch == 's' || ch == 'S') {
             active_tab = 3;
             if (crawl_active.load()) {
                 push_log("[stop] Stopping crawlers gracefully (finishing in-flight requests)...");
@@ -480,14 +512,14 @@ int TuiApp::run() {
             } else {
                 push_log("[info] No crawlers currently running.");
             }
-        } else if (ch == 't') {
+        } else if (ch == 't' || ch == 'T') {
             std::string val = prompt_input(max_y, max_x, "Number of concurrent crawlers (1-64)");
             if (!val.empty()) {
                 apply_setting(cfg_, "threads", val);
                 push_log("[config] Concurrent crawlers set to " + std::to_string(cfg_.threads) +
                          (crawl_active.load() ? " (takes effect on next Start)" : ""));
             }
-        } else if (ch == 'r') {
+        } else if (ch == 'r' || ch == 'R') {
             active_tab = 3;
             push_log("Rechecking known sites (up to 20)...");
             NetClient net(cfg_);
@@ -496,7 +528,7 @@ int TuiApp::run() {
                 push_log(msg);
             });
             push_log("Rechecked " + std::to_string(n) + " sites.");
-        } else if (ch == 'x') {
+        } else if (ch == 'x' || ch == 'X') {
             std::string path = prompt_input(max_y, max_x, "Export single-file bundle path (e.g. backup.json)");
             if (!path.empty()) {
                 active_tab = 3;
@@ -506,7 +538,7 @@ int TuiApp::run() {
                     push_log("[fail] Could not write export file: " + path);
                 }
             }
-        } else if (ch == 'i') {
+        } else if (ch == 'i' || ch == 'I') {
             std::string path = prompt_input(max_y, max_x, "Import single-file bundle path (e.g. backup.json)");
             if (!path.empty()) {
                 active_tab = 3;
