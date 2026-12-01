@@ -1,7 +1,8 @@
 CXX ?= g++
 PKG_CONFIG ?= pkg-config
 
-CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wpedantic -pthread -MMD -MP
+OPT ?= -O1 -pipe
+CXXFLAGS ?= -std=c++20 $(OPT) -Wall -Wextra -Wpedantic -pthread -MMD -MP
 INCLUDES := -Iinclude $(shell $(PKG_CONFIG) --cflags sqlite3 libcurl openssl ncursesw)
 LIBS := $(shell $(PKG_CONFIG) --libs sqlite3 libcurl openssl ncursesw) -pthread
 

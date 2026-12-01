@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <regex>
 #include <sstream>
 #include <unordered_set>
 
@@ -75,29 +74,59 @@ std::string extract_attr(const std::string& tag, const std::string& attr_name) {
 
 } // namespace
 
-std::vector<std::string> extract_onion_urls_from_text(const std::string& text) {
-    static const std::regex onion_re(
-        R"((?:https?://)?([a-zA-Z2-7]{56}\.onion)(?::[0-9]{1,5})?(?:/[^\s"'<>()\[\]{}]*)?)",
-        std::regex::optimize
-    );
+namespace {
 
+bool is_base32_char(unsigned char c) {
+    c = static_cast<unsigned char>(std::tolower(c));
+    return (c >= 'a' && c <= 'z') || (c >= '2' && c <= '7');
+}
+
+bool is_url_stop_char(unsigned char c) {
+    return std::isspace(c) || c == '"' || c == '\'' || c == '<' || c == '>' ||
+           c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}';
+}
+
+} // namespace
+
+std::vector<std::string> extract_onion_urls_from_text(const std::string& text) {
     std::unordered_set<std::string> seen;
     std::vector<std::string> out;
 
-    auto begin = std::sregex_iterator(text.begin(), text.end(), onion_re);
-    auto end = std::sregex_iterator();
-    for (auto it = begin; it != end; ++it) {
-        std::string full = (*it)[0].str();
-        if (full.find("://") == std::string::npos) {
-            full = "http://" + full;
-        }
-        auto parsed = parse_and_canonicalize_url(full);
-        if (parsed.valid && parsed.is_onion) {
-            std::string canon = parsed.canonical();
-            if (seen.insert(canon).second) {
-                out.push_back(std::move(canon));
+    size_t pos = 0;
+    while ((pos = text.find(".onion", pos)) != std::string::npos) {
+        if (pos >= 56) {
+            size_t host_start = pos - 56;
+            bool ok_b32 = true;
+            for (size_t i = host_start; i < pos; ++i) {
+                if (!is_base32_char(static_cast<unsigned char>(text[i]))) {
+                    ok_b32 = false;
+                    break;
+                }
+            }
+            // Ensure it's not a 57+ char token
+            if (ok_b32 && host_start > 0 && is_base32_char(static_cast<unsigned char>(text[host_start - 1]))) {
+                ok_b32 = false;
+            }
+            if (ok_b32) {
+                std::string scheme = "http://";
+                if (host_start >= 8 && text.compare(host_start - 8, 8, "https://") == 0) {
+                    scheme = "https://";
+                }
+                size_t end = pos + 6; // after ".onion"
+                while (end < text.size() && !is_url_stop_char(static_cast<unsigned char>(text[end]))) {
+                    ++end;
+                }
+                std::string full = scheme + text.substr(host_start, end - host_start);
+                auto parsed = parse_and_canonicalize_url(full);
+                if (parsed.valid && parsed.is_onion) {
+                    std::string canon = parsed.canonical();
+                    if (seen.insert(canon).second) {
+                        out.push_back(std::move(canon));
+                    }
+                }
             }
         }
+        pos += 6;
     }
     return out;
 }
