@@ -1,0 +1,55 @@
+#pragma once
+
+#include "soulfinder/config.hpp"
+#include "soulfinder/net.hpp"
+#include "soulfinder/storage.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+namespace soulfinder {
+
+struct CrawlStats {
+    std::atomic<int> processed{0};
+    std::atomic<int> online{0};
+    std::atomic<int> down{0};
+    std::atomic<int> new_links_queued{0};
+    std::atomic<int64_t> keywords_registered{0};
+};
+
+using CrawlProgressCb = std::function<void(const std::string& msg)>;
+
+class Crawler {
+public:
+    Crawler(const Config& cfg, Storage& storage, const NetClient& net);
+
+    // Stage 2: Crawl queued URLs across N worker threads.
+    // max_pages == 0 means drain entire queue.
+    void run(int max_pages = 0, CrawlProgressCb progress_cb = nullptr);
+
+    void stop();
+
+    // Re-check status (online/down) of previously discovered sites.
+    int recheck_sites(int limit = 50, CrawlProgressCb progress_cb = nullptr);
+
+    const CrawlStats& stats() const { return stats_; }
+
+private:
+    Config cfg_;
+    Storage& storage_;
+    const NetClient& net_;
+    CrawlStats stats_;
+    std::atomic<bool> stop_requested_{false};
+
+    std::mutex host_mu_;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> host_last_hit_;
+
+    void enforce_politeness(const std::string& host);
+    void process_item(const QueueItem& item, CrawlProgressCb progress_cb);
+};
+
+} // namespace soulfinder
