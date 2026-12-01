@@ -19,8 +19,10 @@ Fast, security-hardened **C++20** darkweb (`.onion`) & clearnet scope-expanding 
    - Database constraints (`PRIMARY KEY(code, site_id)`) guarantee no duplicate keyword/code per website.
 4. **Uptime & Site Documentation**
    - Tracks `online`, `down`, `timeout`, HTTP status code, latency (ms), `<title>`, `<meta name="description">`, `Server` header, `Onion-Location`, SHA-256 content hash, discovery source, and historical check logs (`site_checks`).
-5. **Fast ncurses TUI + Scriptable CLI**
+5. **Fast ncurses TUI + Scriptable CLI + Live Settings**
    - Browse sites, filter by `online`/`down`/`.onion`, inspect keyword codes, run multi-word searches, and trigger crawls over SSH or on a postmarketOS phone.
+   - Edit `max_depth`, `threads`, Tor proxy, timeouts, and scope policies live in the `[5] Settings` tab (persisted to `soulfinder.conf`) or via `soulfinder config set <key> <value>`.
+   - **Single-File Export & Import**: Export all found sites, metadata, indexed keywords, and pending queue to a single JSON bundle (`export backup.json` or `x` in TUI) and import/merge it into any database (`import backup.json` or `i` in TUI).
 
 ## Build on postmarketOS (aarch64) / Alpine Linux
 
@@ -50,5 +52,7 @@ make test
 ./soulfinder search "privacy pgp"
 ./soulfinder inspect 1
 ./soulfinder stats
-./soulfinder export results.json
+./soulfinder config set max_depth 5
+./soulfinder export backup.json
+./soulfinder import backup.json
 ```

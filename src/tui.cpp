@@ -1,6 +1,7 @@
 #include "soulfinder/tui.hpp"
 #include "soulfinder/crawler.hpp"
 #include "soulfinder/hidden_discovery.hpp"
+#include "soulfinder/net.hpp"
 #include "soulfinder/scope.hpp"
 #include "soulfinder/security.hpp"
 
@@ -87,10 +88,62 @@ void draw_site_modal(const SiteRecord& site, const std::vector<std::string>& cod
     delwin(win);
 }
 
+struct SettingItem {
+    std::string key;
+    std::string label;
+    std::string value;
+    bool is_bool;
+};
+
+std::vector<SettingItem> build_settings_list(const Config& cfg) {
+    return {
+        {"max_depth", "Max Crawl Depth (0-20)", std::to_string(cfg.max_depth), false},
+        {"threads", "Crawler Threads (1-64)", std::to_string(cfg.threads), false},
+        {"crawl_batch_limit", "TUI Crawl Batch Limit (0=all)", std::to_string(cfg.crawl_batch_limit), false},
+        {"domain_delay_ms", "Per-Host Politeness Delay (ms)", std::to_string(cfg.domain_delay_ms), false},
+        {"max_links_per_page", "Max Links Per Page", std::to_string(cfg.max_links_per_page), false},
+        {"max_response_bytes", "Max Response Size (bytes)", std::to_string(cfg.max_response_bytes), false},
+        {"connect_timeout_sec", "Connect Timeout (sec)", std::to_string(cfg.connect_timeout_sec), false},
+        {"request_timeout_sec", "Request Timeout (sec)", std::to_string(cfg.request_timeout_sec), false},
+        {"max_redirects", "Max Redirect Hops", std::to_string(cfg.max_redirects), false},
+        {"tor_socks_host", "Tor SOCKS5h Host", cfg.tor_socks_host, false},
+        {"tor_socks_port", "Tor SOCKS5h Port", std::to_string(cfg.tor_socks_port), false},
+        {"strict_tor_only", "Strict Tor-Only (all traffic)", cfg.strict_tor_only ? "true" : "false", true},
+        {"onion_only_crawl", "Onion-Only Recursive Crawl", cfg.onion_only_crawl ? "true" : "false", true},
+        {"include_clearnet_in_expand", "Include Clearnet in Stage 1", cfg.include_clearnet_in_expand ? "true" : "false", true},
+        {"allow_onion_to_clearnet_redirect", "Allow .onion -> Clearnet Redirect", cfg.allow_onion_to_clearnet_redirect ? "true" : "false", true},
+        {"user_agent", "HTTP User-Agent", cfg.user_agent, false}
+    };
+}
+
+void apply_setting(Config& cfg, const std::string& key, const std::string& val) {
+    try {
+        if (key == "max_depth") cfg.max_depth = std::clamp(std::stoi(val), 0, 20);
+        else if (key == "threads") cfg.threads = std::clamp(std::stoi(val), 1, 64);
+        else if (key == "crawl_batch_limit") cfg.crawl_batch_limit = std::clamp(std::stoi(val), 0, 100000);
+        else if (key == "domain_delay_ms") cfg.domain_delay_ms = std::clamp(std::stoi(val), 0, 60000);
+        else if (key == "max_links_per_page") cfg.max_links_per_page = std::clamp<size_t>(std::stoull(val), 10, 5000);
+        else if (key == "max_response_bytes") cfg.max_response_bytes = std::clamp<size_t>(std::stoull(val), 4096, 50 * 1024 * 1024);
+        else if (key == "connect_timeout_sec") cfg.connect_timeout_sec = std::clamp(std::stol(val), 1L, 120L);
+        else if (key == "request_timeout_sec") cfg.request_timeout_sec = std::clamp(std::stol(val), 1L, 300L);
+        else if (key == "max_redirects") cfg.max_redirects = std::clamp(std::stol(val), 0L, 10L);
+        else if (key == "tor_socks_host" && !val.empty()) cfg.tor_socks_host = val;
+        else if (key == "tor_socks_port") cfg.tor_socks_port = static_cast<uint16_t>(std::clamp(std::stoi(val), 1, 65535));
+        else if (key == "strict_tor_only") cfg.strict_tor_only = !cfg.strict_tor_only;
+        else if (key == "onion_only_crawl") cfg.onion_only_crawl = !cfg.onion_only_crawl;
+        else if (key == "include_clearnet_in_expand") cfg.include_clearnet_in_expand = !cfg.include_clearnet_in_expand;
+        else if (key == "allow_onion_to_clearnet_redirect") cfg.allow_onion_to_clearnet_redirect = !cfg.allow_onion_to_clearnet_redirect;
+        else if (key == "user_agent" && !val.empty()) cfg.user_agent = val;
+    } catch (...) {
+        // Ignore invalid numeric input
+    }
+    cfg.save();
+}
+
 } // namespace
 
-TuiApp::TuiApp(const Config& cfg, Storage& storage, const NetClient& net)
-    : cfg_(cfg), storage_(storage), net_(net) {}
+TuiApp::TuiApp(Config& cfg, Storage& storage)
+    : cfg_(cfg), storage_(storage) {}
 
 int TuiApp::run() {
     initscr();
@@ -108,7 +161,7 @@ int TuiApp::run() {
         init_pair(5, COLOR_BLACK, COLOR_CYAN);
     }
 
-    int active_tab = 0; // 0=Sites, 1=Search, 2=Codes, 3=Log/Actions
+    int active_tab = 0; // 0=Sites, 1=Search, 2=Codes, 3=Log/Actions, 4=Settings
     int selected = 0;
     int filter_idx = 0;
     const char* filters[] = {"all", "online", "down", "onion"};
@@ -117,11 +170,11 @@ int TuiApp::run() {
     std::vector<SiteRecord> search_results;
     std::vector<KeywordEntry> search_matched_entries;
     std::vector<std::string> action_logs = {
-        "SoulFinder C++20 TUI ready (Hybrid routing: .onion -> Tor SOCKS5h).",
-        "Press 'e' to expand scope, 'h' for hidden discovery, 'c' to crawl queue."
+        "SoulFinder C++20 TUI ready.",
+        "Press 'e' to run Stage 1 (expand scope with your keywords), 'c' to crawl, 'x'/'i' to export/import."
     };
 
-    bool tor_up = net_.check_tor_proxy();
+    bool tor_up = NetClient(cfg_).check_tor_proxy();
     bool running = true;
 
     while (running) {
@@ -145,13 +198,13 @@ int TuiApp::run() {
         attroff(COLOR_PAIR(5));
 
         // Tab bar
-        const char* tabs[] = {"[1] Sites", "[2] Search", "[3] KW Codes", "[4] Actions/Log"};
+        const char* tabs[] = {"[1] Sites", "[2] Search", "[3] KW Codes", "[4] Actions/Log", "[5] Settings"};
         int col = 1;
-        for (int t = 0; t < 4; ++t) {
+        for (int t = 0; t < 5; ++t) {
             if (t == active_tab) attron(A_REVERSE | COLOR_PAIR(1));
             mvprintw(1, col, " %s ", tabs[t]);
             if (t == active_tab) attroff(A_REVERSE | COLOR_PAIR(1));
-            col += 18;
+            col += 16;
         }
         mvhline(2, 0, ACS_HLINE, max_x);
 
@@ -160,13 +213,14 @@ int TuiApp::run() {
 
         std::vector<SiteRecord> sites;
         std::vector<KeywordEntry> kw_list;
+        std::vector<SettingItem> settings_list;
 
         if (active_tab == 0) {
             std::string f = filters[filter_idx];
             bool onion_only = (f == "onion");
             std::string st_filter = onion_only ? "all" : f;
             sites = storage_.list_sites(st_filter, onion_only, 200, 0);
-            mvprintw(3, 1, "Filter: [%s] (press 'f' to cycle) | Showing %zu sites", f.c_str(), sites.size());
+            mvprintw(3, 1, "Filter: [%s] ('f' cycle) | Showing %zu sites | 'x' Export / 'i' Import", f.c_str(), sites.size());
             if (selected >= static_cast<int>(sites.size())) selected = std::max(0, static_cast<int>(sites.size()) - 1);
 
             int start = std::max(0, selected - list_height / 2);
@@ -230,35 +284,45 @@ int TuiApp::run() {
                          static_cast<long long>(k.site_count));
                 if (start + i == selected) attroff(A_REVERSE);
             }
-        } else {
-            mvprintw(3, 1, "Activity Log (press 'e' expand, 'h' hidden, 'c' crawl, 'r' recheck)");
+        } else if (active_tab == 3) {
+            mvprintw(3, 1, "Activity Log ('e':Expand  'h':Hidden  'c':Crawl  'r':Recheck  'x':Export  'i':Import)");
             int start = std::max(0, static_cast<int>(action_logs.size()) - list_height);
             for (int i = 0; i < list_height && (start + i) < static_cast<int>(action_logs.size()); ++i) {
                 mvprintw(list_top + i, 1, "%s",
                          sanitize_for_terminal(action_logs[start + i], static_cast<size_t>(max_x - 2)).c_str());
+            }
+        } else {
+            settings_list = build_settings_list(cfg_);
+            mvprintw(3, 1, "Settings (saved to %s) | Press Enter/Space to edit or toggle",
+                     sanitize_for_terminal(cfg_.config_path, 60).c_str());
+            if (selected >= static_cast<int>(settings_list.size())) {
+                selected = std::max(0, static_cast<int>(settings_list.size()) - 1);
+            }
+            int start = std::max(0, selected - list_height / 2);
+            for (int i = 0; i < list_height && (start + i) < static_cast<int>(settings_list.size()); ++i) {
+                const auto& item = settings_list[start + i];
+                if (start + i == selected) attron(A_REVERSE);
+                mvprintw(list_top + i, 1, "%-36s : %s",
+                         item.label.c_str(),
+                         sanitize_for_terminal(item.value, static_cast<size_t>(std::max(10, max_x - 42))).c_str());
+                if (start + i == selected) attroff(A_REVERSE);
             }
         }
 
         // Footer
         mvhline(max_y - 3, 0, ACS_HLINE, max_x);
         attron(COLOR_PAIR(1));
-        mvprintw(max_y - 1, 1, "1-4:Tab  j/k:Move  Enter:Inspect  f:Filter  /:Search  e:Expand  h:Hidden  c:Crawl  r:Recheck  q:Quit");
+        mvprintw(max_y - 1, 1, "1-5:Tab  j/k:Move  Enter:Select  /:Search  e:Expand  h:Hidden  c:Crawl  r:Recheck  x:Export  i:Import  q:Quit");
         attroff(COLOR_PAIR(1));
         refresh();
 
         int ch = getch();
         if (ch == 'q' || ch == 'Q') {
             running = false;
-        } else if (ch == '1') {
-            active_tab = 0; selected = 0;
-        } else if (ch == '2') {
-            active_tab = 1; selected = 0;
-        } else if (ch == '3') {
-            active_tab = 2; selected = 0;
-        } else if (ch == '4') {
-            active_tab = 3; selected = 0;
+        } else if (ch >= '1' && ch <= '5') {
+            active_tab = ch - '1'; selected = 0;
         } else if (ch == '\t') {
-            active_tab = (active_tab + 1) % 4; selected = 0;
+            active_tab = (active_tab + 1) % 5; selected = 0;
         } else if (ch == KEY_DOWN || ch == 'j') {
             selected++;
         } else if (ch == KEY_UP || ch == 'k') {
@@ -266,13 +330,22 @@ int TuiApp::run() {
         } else if (ch == 'f' && active_tab == 0) {
             filter_idx = (filter_idx + 1) % 4;
             selected = 0;
-        } else if (ch == '\n' || ch == KEY_ENTER) {
+        } else if (ch == '\n' || ch == KEY_ENTER || ch == ' ') {
             if (active_tab == 0 && selected < static_cast<int>(sites.size())) {
                 auto codes = storage_.get_site_codes(sites[selected].id, 200);
                 draw_site_modal(sites[selected], codes);
             } else if (active_tab == 1 && selected < static_cast<int>(search_results.size())) {
                 auto codes = storage_.get_site_codes(search_results[selected].id, 200);
                 draw_site_modal(search_results[selected], codes);
+            } else if (active_tab == 4 && selected < static_cast<int>(settings_list.size())) {
+                const auto& item = settings_list[selected];
+                if (item.is_bool) {
+                    apply_setting(cfg_, item.key, "");
+                } else {
+                    std::string nv = prompt_input(max_y, max_x, "New value for " + item.label);
+                    if (!nv.empty()) apply_setting(cfg_, item.key, nv);
+                }
+                tor_up = NetClient(cfg_).check_tor_proxy();
             }
         } else if (ch == '/') {
             std::string q = prompt_input(max_y, max_x, "Search words (space-separated)");
@@ -288,19 +361,22 @@ int TuiApp::run() {
                 selected = 0;
             }
         } else if (ch == 'e') {
-            std::string kw = prompt_input(max_y, max_x, "Scope Expand Keywords");
+            std::string kw = prompt_input(max_y, max_x, "Stage 1 Keywords (adds newly found sites to queue)");
             if (!kw.empty()) {
                 active_tab = 3;
-                action_logs.push_back("Expanding scope for: " + kw + " ...");
-                ScopeExpander expander(cfg_, storage_, net_);
-                auto res = expander.expand(kw, true, true, false);
+                action_logs.push_back("Running Stage 1 scope expansion for: " + kw + " ...");
+                NetClient net(cfg_);
+                ScopeExpander expander(cfg_, storage_, net);
+                auto res = expander.expand(kw, true, true, cfg_.include_clearnet_in_expand);
                 for (const auto& l : res.logs) action_logs.push_back(l);
-                tor_up = net_.check_tor_proxy();
+                action_logs.push_back("Queued +" + std::to_string(res.urls_discovered) + " new URLs.");
+                tor_up = net.check_tor_proxy();
             }
         } else if (ch == 'h') {
             std::string kw = prompt_input(max_y, max_x, "Hidden Discovery filter (optional)");
             active_tab = 3;
-            HiddenDiscoverer hd(cfg_, storage_, net_);
+            NetClient net(cfg_);
+            HiddenDiscoverer hd(cfg_, storage_, net);
             auto r1 = hd.mine_ct_logs(kw);
             auto r2 = hd.mine_osint_leaks(kw);
             auto r3 = hd.probe_known_onion_ports(10);
@@ -309,20 +385,46 @@ int TuiApp::run() {
             for (const auto& l : r3.logs) action_logs.push_back(l);
         } else if (ch == 'c') {
             active_tab = 3;
-            action_logs.push_back("Starting crawler (up to 25 queued pages)...");
-            Crawler crawler(cfg_, storage_, net_);
-            crawler.run(25, [&](const std::string& msg) {
+            action_logs.push_back("Starting crawler (batch=" + std::to_string(cfg_.crawl_batch_limit) +
+                                  ", max_depth=" + std::to_string(cfg_.max_depth) + ")...");
+            NetClient net(cfg_);
+            Crawler crawler(cfg_, storage_, net);
+            crawler.run(cfg_.crawl_batch_limit, [&](const std::string& msg) {
                 action_logs.push_back(msg);
             });
             action_logs.push_back("Crawl batch finished.");
         } else if (ch == 'r') {
             active_tab = 3;
             action_logs.push_back("Rechecking known sites (up to 20)...");
-            Crawler crawler(cfg_, storage_, net_);
+            NetClient net(cfg_);
+            Crawler crawler(cfg_, storage_, net);
             int n = crawler.recheck_sites(20, [&](const std::string& msg) {
                 action_logs.push_back(msg);
             });
             action_logs.push_back("Rechecked " + std::to_string(n) + " sites.");
+        } else if (ch == 'x') {
+            std::string path = prompt_input(max_y, max_x, "Export single-file bundle path (e.g. backup.json)");
+            if (!path.empty()) {
+                active_tab = 3;
+                if (storage_.export_json(path)) {
+                    action_logs.push_back("[ok] Exported all sites, keywords, and queue to: " + path);
+                } else {
+                    action_logs.push_back("[fail] Could not write export file: " + path);
+                }
+            }
+        } else if (ch == 'i') {
+            std::string path = prompt_input(max_y, max_x, "Import single-file bundle path (e.g. backup.json)");
+            if (!path.empty()) {
+                active_tab = 3;
+                auto res = storage_.import_json(path);
+                if (res.ok) {
+                    action_logs.push_back("[ok] Imported " + std::to_string(res.sites_imported) + " sites, " +
+                                          std::to_string(res.keywords_linked) + " keyword links, +" +
+                                          std::to_string(res.queue_imported) + " queued URLs from " + path);
+                } else {
+                    action_logs.push_back("[fail] Import error: " + res.error);
+                }
+            }
         }
     }
 

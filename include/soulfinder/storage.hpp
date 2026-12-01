@@ -63,6 +63,14 @@ struct Stats {
     int64_t total_keyword_links = 0;
 };
 
+struct ImportResult {
+    bool ok = false;
+    int sites_imported = 0;
+    int queue_imported = 0;
+    int64_t keywords_linked = 0;
+    std::string error;
+};
+
 class Storage {
 public:
     explicit Storage(const std::string& db_path);
@@ -116,9 +124,10 @@ public:
                                             int limit = 200);
     std::vector<KeywordEntry> list_top_keywords(int limit = 100);
 
-    // Stats & export
+    // Stats & single-file export/import
     Stats get_stats();
     bool export_json(const std::string& out_path);
+    ImportResult import_json(const std::string& in_path);
 
 private:
     sqlite3* db_ = nullptr;

@@ -1,7 +1,7 @@
 CXX ?= g++
 PKG_CONFIG ?= pkg-config
 
-CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wpedantic -pthread
+CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wpedantic -pthread -MMD -MP
 INCLUDES := -Iinclude $(shell $(PKG_CONFIG) --cflags sqlite3 libcurl openssl ncursesw)
 LIBS := $(shell $(PKG_CONFIG) --libs sqlite3 libcurl openssl ncursesw) -pthread
 
@@ -47,3 +47,5 @@ test: $(TEST_BIN)
 
 clean:
 	rm -rf build $(TARGET)
+
+-include $(OBJS:.o=.d) $(MAIN_OBJ:.o=.d) $(TEST_OBJ:.o=.d)

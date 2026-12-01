@@ -39,7 +39,9 @@ Commands:
   inspect <url_or_id>           Show full site details and assigned keyword codes
   recheck [--limit N]           Re-check online/down status of known sites
   stats                         Show database, queue, and keyword-code statistics
-  export <out.json>             Export all sites and keyword codes to JSON
+  export <out.json>             Export all sites, words, and queue to a single file
+  import <in.json>              Import sites, words, and queue from a single file
+  config [show | set <k> <v>]   View or update persistent settings (max_depth, etc.)
 
 Global Options:
   --db <path>                   SQLite database path
@@ -89,7 +91,7 @@ int main(int argc, char** argv) {
     std::string cmd = args.empty() ? "tui" : args[0];
 
     if (cmd == "tui") {
-        TuiApp app(cfg, storage, net);
+        TuiApp app(cfg, storage);
         return app.run();
     }
 
@@ -112,7 +114,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::string kw = args[1];
-        bool clearnet = true, darkweb = true, inc_clear = false;
+        bool clearnet = true, darkweb = true, inc_clear = cfg.include_clearnet_in_expand;
         for (size_t i = 2; i < args.size(); ++i) {
             if (args[i] == "--clearnet-only") darkweb = false;
             else if (args[i] == "--darkweb-only") clearnet = false;
@@ -262,11 +264,78 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (storage.export_json(args[1])) {
-            std::cout << "Exported to " << args[1] << "\n";
+            std::cout << "Exported single-file bundle to " << args[1] << "\n";
             return 0;
         }
         std::cerr << "Export failed.\n";
         return 1;
+    }
+
+    if (cmd == "import") {
+        if (args.size() < 2) {
+            std::cerr << "Error: import requires <in.json>\n";
+            return 1;
+        }
+        auto res = storage.import_json(args[1]);
+        if (res.ok) {
+            std::cout << "Imported " << res.sites_imported << " sites, "
+                      << res.keywords_linked << " keyword links, +"
+                      << res.queue_imported << " queued URLs.\n";
+            return 0;
+        }
+        std::cerr << "Import failed: " << res.error << "\n";
+        return 1;
+    }
+
+    if (cmd == "config") {
+        if (args.size() >= 4 && args[1] == "set") {
+            const std::string& k = args[2];
+            const std::string& v = args[3];
+            auto as_bool = [](const std::string& s) { return s == "1" || s == "true" || s == "yes"; };
+            if (k == "max_depth") cfg.max_depth = std::stoi(v);
+            else if (k == "threads") cfg.threads = std::stoi(v);
+            else if (k == "crawl_batch_limit") cfg.crawl_batch_limit = std::stoi(v);
+            else if (k == "domain_delay_ms") cfg.domain_delay_ms = std::stoi(v);
+            else if (k == "tor_socks_host") cfg.tor_socks_host = v;
+            else if (k == "tor_socks_port") cfg.tor_socks_port = static_cast<uint16_t>(std::stoi(v));
+            else if (k == "strict_tor_only") cfg.strict_tor_only = as_bool(v);
+            else if (k == "onion_only_crawl") cfg.onion_only_crawl = as_bool(v);
+            else if (k == "include_clearnet_in_expand") cfg.include_clearnet_in_expand = as_bool(v);
+            else if (k == "allow_onion_to_clearnet_redirect") cfg.allow_onion_to_clearnet_redirect = as_bool(v);
+            else if (k == "connect_timeout_sec") cfg.connect_timeout_sec = std::stol(v);
+            else if (k == "request_timeout_sec") cfg.request_timeout_sec = std::stol(v);
+            else if (k == "max_response_bytes") cfg.max_response_bytes = std::stoull(v);
+            else if (k == "max_redirects") cfg.max_redirects = std::stol(v);
+            else if (k == "max_links_per_page") cfg.max_links_per_page = std::stoull(v);
+            else if (k == "user_agent") cfg.user_agent = v;
+            else {
+                std::cerr << "Unknown config key: " << k << "\n";
+                return 1;
+            }
+            if (cfg.save()) {
+                std::cout << "Saved " << k << "=" << v << " to " << cfg.config_path << "\n";
+                return 0;
+            }
+            std::cerr << "Failed to save config.\n";
+            return 1;
+        }
+        std::cout << "Config file: " << cfg.config_path << "\n"
+                  << "  max_depth=" << cfg.max_depth << "\n"
+                  << "  threads=" << cfg.threads << "\n"
+                  << "  crawl_batch_limit=" << cfg.crawl_batch_limit << "\n"
+                  << "  domain_delay_ms=" << cfg.domain_delay_ms << "\n"
+                  << "  tor_socks_host=" << cfg.tor_socks_host << "\n"
+                  << "  tor_socks_port=" << cfg.tor_socks_port << "\n"
+                  << "  strict_tor_only=" << (cfg.strict_tor_only ? "true" : "false") << "\n"
+                  << "  onion_only_crawl=" << (cfg.onion_only_crawl ? "true" : "false") << "\n"
+                  << "  include_clearnet_in_expand=" << (cfg.include_clearnet_in_expand ? "true" : "false") << "\n"
+                  << "  allow_onion_to_clearnet_redirect=" << (cfg.allow_onion_to_clearnet_redirect ? "true" : "false") << "\n"
+                  << "  connect_timeout_sec=" << cfg.connect_timeout_sec << "\n"
+                  << "  request_timeout_sec=" << cfg.request_timeout_sec << "\n"
+                  << "  max_response_bytes=" << cfg.max_response_bytes << "\n"
+                  << "  max_redirects=" << cfg.max_redirects << "\n"
+                  << "  max_links_per_page=" << cfg.max_links_per_page << "\n";
+        return 0;
     }
 
     std::cerr << "Unknown command: " << cmd << "\n";

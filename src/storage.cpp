@@ -754,34 +754,366 @@ Stats Storage::get_stats() {
 }
 
 bool Storage::export_json(const std::string& out_path) {
-    auto sites = list_sites("all", false, 100000, 0);
+    auto sites = list_sites("all", false, 1000000, 0);
     std::ofstream ofs(out_path);
     if (!ofs) return false;
-    ofs << "[\n";
+
+    auto get_site_words = [this](int64_t site_id) -> std::vector<std::string> {
+        std::lock_guard<std::mutex> lock(mu_);
+        const char* sql = R"SQL(
+            SELECT ke.word
+            FROM site_keyword_codes skc
+            JOIN keyword_entries ke ON ke.code = skc.code
+            WHERE skc.site_id = ?
+            ORDER BY ke.id ASC;
+        )SQL";
+        sqlite3_stmt* stmt = nullptr;
+        std::vector<std::string> words;
+        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(stmt, 1, site_id);
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                words.push_back(col_text(stmt, 0));
+            }
+            sqlite3_finalize(stmt);
+        }
+        return words;
+    };
+
+    std::vector<QueueItem> queued_items;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        const char* qsql = R"SQL(
+            SELECT id, url, host, is_onion, stage, depth, priority, discovery_source, parent_url, state, attempts
+            FROM crawl_queue WHERE state = 'queued' ORDER BY id ASC LIMIT 1000000;
+        )SQL";
+        sqlite3_stmt* qstmt = nullptr;
+        if (sqlite3_prepare_v2(db_, qsql, -1, &qstmt, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(qstmt) == SQLITE_ROW) {
+                QueueItem q;
+                q.url = col_text(qstmt, 1);
+                q.host = col_text(qstmt, 2);
+                q.is_onion = sqlite3_column_int(qstmt, 3) != 0;
+                q.stage = col_text(qstmt, 4);
+                q.depth = sqlite3_column_int(qstmt, 5);
+                q.priority = sqlite3_column_int(qstmt, 6);
+                q.discovery_source = col_text(qstmt, 7);
+                q.parent_url = col_text(qstmt, 8);
+                queued_items.push_back(std::move(q));
+            }
+            sqlite3_finalize(qstmt);
+        }
+    }
+
+    ofs << "{\n  \"format\": \"soulfinder-bundle-v1\",\n  \"sites\": [\n";
     for (size_t i = 0; i < sites.size(); ++i) {
         const auto& s = sites[i];
-        auto codes = get_site_codes(s.id, 10000);
-        ofs << "  {\n"
-            << "    \"id\": " << s.id << ",\n"
-            << "    \"url\": \"" << json_escape(s.url) << "\",\n"
-            << "    \"host\": \"" << json_escape(s.host) << "\",\n"
-            << "    \"is_onion\": " << (s.is_onion ? "true" : "false") << ",\n"
-            << "    \"status\": \"" << json_escape(s.status) << "\",\n"
-            << "    \"http_code\": " << s.http_code << ",\n"
-            << "    \"latency_ms\": " << s.latency_ms << ",\n"
-            << "    \"title\": \"" << json_escape(s.title) << "\",\n"
-            << "    \"discovery_source\": \"" << json_escape(s.discovery_source) << "\",\n"
-            << "    \"last_checked\": \"" << json_escape(s.last_checked) << "\",\n"
-            << "    \"keyword_codes\": [";
+        auto codes = get_site_codes(s.id, 50000);
+        auto words = get_site_words(s.id);
+        ofs << "    {\n"
+            << "      \"url\": \"" << json_escape(s.url) << "\",\n"
+            << "      \"host\": \"" << json_escape(s.host) << "\",\n"
+            << "      \"is_onion\": " << (s.is_onion ? "true" : "false") << ",\n"
+            << "      \"status\": \"" << json_escape(s.status) << "\",\n"
+            << "      \"http_code\": " << s.http_code << ",\n"
+            << "      \"latency_ms\": " << s.latency_ms << ",\n"
+            << "      \"title\": \"" << json_escape(s.title) << "\",\n"
+            << "      \"meta_description\": \"" << json_escape(s.meta_description) << "\",\n"
+            << "      \"server_header\": \"" << json_escape(s.server_header) << "\",\n"
+            << "      \"onion_location\": \"" << json_escape(s.onion_location) << "\",\n"
+            << "      \"content_type\": \"" << json_escape(s.content_type) << "\",\n"
+            << "      \"content_hash\": \"" << json_escape(s.content_hash) << "\",\n"
+            << "      \"depth\": " << s.depth << ",\n"
+            << "      \"discovery_source\": \"" << json_escape(s.discovery_source) << "\",\n"
+            << "      \"parent_url\": \"" << json_escape(s.parent_url) << "\",\n"
+            << "      \"artifacts_json\": \"" << json_escape(s.artifacts_json) << "\",\n"
+            << "      \"keyword_codes\": [";
         for (size_t j = 0; j < codes.size(); ++j) {
             if (j > 0) ofs << ", ";
             ofs << "\"" << json_escape(codes[j]) << "\"";
         }
-        ofs << "]\n  }" << (i + 1 < sites.size() ? "," : "") << "\n";
+        ofs << "],\n      \"words\": [";
+        for (size_t j = 0; j < words.size(); ++j) {
+            if (j > 0) ofs << ", ";
+            ofs << "\"" << json_escape(words[j]) << "\"";
+        }
+        ofs << "]\n    }" << (i + 1 < sites.size() ? "," : "") << "\n";
     }
-    ofs << "]\n";
+    ofs << "  ],\n  \"queue\": [\n";
+    for (size_t i = 0; i < queued_items.size(); ++i) {
+        const auto& q = queued_items[i];
+        ofs << "    {\n"
+            << "      \"url\": \"" << json_escape(q.url) << "\",\n"
+            << "      \"host\": \"" << json_escape(q.host) << "\",\n"
+            << "      \"is_onion\": " << (q.is_onion ? "true" : "false") << ",\n"
+            << "      \"stage\": \"" << json_escape(q.stage) << "\",\n"
+            << "      \"depth\": " << q.depth << ",\n"
+            << "      \"priority\": " << q.priority << ",\n"
+            << "      \"discovery_source\": \"" << json_escape(q.discovery_source) << "\",\n"
+            << "      \"parent_url\": \"" << json_escape(q.parent_url) << "\"\n"
+            << "    }" << (i + 1 < queued_items.size() ? "," : "") << "\n";
+    }
+    ofs << "  ]\n}\n";
     ::chmod(out_path.c_str(), 0600);
     return true;
+}
+
+namespace {
+
+struct JsonVal {
+    enum Type { JNull, JBool, JInt, JStr, JArr, JObj };
+    Type type = JNull;
+    bool bval = false;
+    int64_t ival = 0;
+    std::string sval;
+    std::vector<JsonVal> arr;
+    std::vector<std::pair<std::string, JsonVal>> obj;
+
+    const JsonVal* get(const std::string& key) const {
+        if (type != JObj) return nullptr;
+        for (const auto& [k, v] : obj) {
+            if (k == key) return &v;
+        }
+        return nullptr;
+    }
+    std::string str(const std::string& key, const std::string& def = "") const {
+        const auto* v = get(key);
+        return (v && v->type == JStr) ? v->sval : def;
+    }
+    int64_t num(const std::string& key, int64_t def = 0) const {
+        const auto* v = get(key);
+        return (v && v->type == JInt) ? v->ival : def;
+    }
+    bool boolean(const std::string& key, bool def = false) const {
+        const auto* v = get(key);
+        return (v && v->type == JBool) ? v->bval : def;
+    }
+};
+
+class JsonParser {
+public:
+    explicit JsonParser(const std::string& s) : s_(s) {}
+    bool parse(JsonVal& out) {
+        skip_ws();
+        if (!parse_val(out)) return false;
+        skip_ws();
+        return pos_ == s_.size();
+    }
+
+private:
+    const std::string& s_;
+    size_t pos_ = 0;
+
+    void skip_ws() {
+        while (pos_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+    }
+
+    bool parse_str(std::string& out) {
+        if (pos_ >= s_.size() || s_[pos_] != '"') return false;
+        ++pos_;
+        out.clear();
+        while (pos_ < s_.size()) {
+            char c = s_[pos_++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (pos_ >= s_.size()) return false;
+                char esc = s_[pos_++];
+                switch (esc) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        if (pos_ + 4 > s_.size()) return false;
+                        unsigned int cp = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            char h = s_[pos_++];
+                            cp <<= 4;
+                            if (h >= '0' && h <= '9') cp |= (h - '0');
+                            else if (h >= 'a' && h <= 'f') cp |= (h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') cp |= (h - 'A' + 10);
+                            else return false;
+                        }
+                        if (cp < 0x80) out.push_back(static_cast<char>(cp));
+                        else out.push_back('?');
+                        break;
+                    }
+                    default: return false;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+
+    bool parse_val(JsonVal& out) {
+        skip_ws();
+        if (pos_ >= s_.size()) return false;
+        char c = s_[pos_];
+        if (c == '"') {
+            out.type = JsonVal::JStr;
+            return parse_str(out.sval);
+        }
+        if (c == '{') {
+            out.type = JsonVal::JObj;
+            ++pos_;
+            skip_ws();
+            if (pos_ < s_.size() && s_[pos_] == '}') { ++pos_; return true; }
+            while (pos_ < s_.size()) {
+                skip_ws();
+                std::string key;
+                if (!parse_str(key)) return false;
+                skip_ws();
+                if (pos_ >= s_.size() || s_[pos_] != ':') return false;
+                ++pos_;
+                JsonVal val;
+                if (!parse_val(val)) return false;
+                out.obj.emplace_back(std::move(key), std::move(val));
+                skip_ws();
+                if (pos_ < s_.size() && s_[pos_] == ',') { ++pos_; continue; }
+                if (pos_ < s_.size() && s_[pos_] == '}') { ++pos_; return true; }
+                return false;
+            }
+            return false;
+        }
+        if (c == '[') {
+            out.type = JsonVal::JArr;
+            ++pos_;
+            skip_ws();
+            if (pos_ < s_.size() && s_[pos_] == ']') { ++pos_; return true; }
+            while (pos_ < s_.size()) {
+                JsonVal val;
+                if (!parse_val(val)) return false;
+                out.arr.push_back(std::move(val));
+                skip_ws();
+                if (pos_ < s_.size() && s_[pos_] == ',') { ++pos_; continue; }
+                if (pos_ < s_.size() && s_[pos_] == ']') { ++pos_; return true; }
+                return false;
+            }
+            return false;
+        }
+        if (s_.compare(pos_, 4, "true") == 0) { pos_ += 4; out.type = JsonVal::JBool; out.bval = true; return true; }
+        if (s_.compare(pos_, 5, "false") == 0) { pos_ += 5; out.type = JsonVal::JBool; out.bval = false; return true; }
+        if (s_.compare(pos_, 4, "null") == 0) { pos_ += 4; out.type = JsonVal::JNull; return true; }
+        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
+            size_t start = pos_;
+            if (s_[pos_] == '-') ++pos_;
+            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+            if (pos_ < s_.size() && (s_[pos_] == '.' || s_[pos_] == 'e' || s_[pos_] == 'E')) {
+                while (pos_ < s_.size() && (std::isdigit(static_cast<unsigned char>(s_[pos_])) ||
+                       s_[pos_] == '.' || s_[pos_] == 'e' || s_[pos_] == 'E' ||
+                       s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
+            }
+            out.type = JsonVal::JInt;
+            try { out.ival = std::stoll(s_.substr(start, pos_ - start)); } catch (...) { out.ival = 0; }
+            return true;
+        }
+        return false;
+    }
+};
+
+} // namespace
+
+ImportResult Storage::import_json(const std::string& in_path) {
+    ImportResult res;
+    std::ifstream ifs(in_path);
+    if (!ifs) {
+        res.error = "Cannot open file: " + in_path;
+        return res;
+    }
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    JsonVal root;
+    JsonParser parser(content);
+    if (!parser.parse(root)) {
+        res.error = "Invalid JSON bundle format";
+        return res;
+    }
+
+    const JsonVal* sites_arr = nullptr;
+    const JsonVal* queue_arr = nullptr;
+    if (root.type == JsonVal::JObj) {
+        sites_arr = root.get("sites");
+        queue_arr = root.get("queue");
+    } else if (root.type == JsonVal::JArr) {
+        sites_arr = &root;
+    } else {
+        res.error = "Unexpected JSON root type";
+        return res;
+    }
+
+    if (sites_arr && sites_arr->type == JsonVal::JArr) {
+        for (const auto& item : sites_arr->arr) {
+            if (item.type != JsonVal::JObj) continue;
+            std::string url = item.str("url");
+            if (url.empty()) continue;
+
+            SiteRecord s;
+            s.url = url;
+            s.host = item.str("host");
+            if (s.host.empty()) {
+                auto p = parse_and_canonicalize_url(url);
+                s.host = p.valid ? p.host : url;
+                s.is_onion = p.valid ? p.is_onion : item.boolean("is_onion", false);
+            } else {
+                s.is_onion = item.boolean("is_onion", is_onion_host(s.host));
+            }
+            s.status = item.str("status", "pending");
+            s.http_code = static_cast<int>(item.num("http_code", 0));
+            s.latency_ms = static_cast<int>(item.num("latency_ms", 0));
+            s.title = item.str("title");
+            s.meta_description = item.str("meta_description");
+            s.server_header = item.str("server_header");
+            s.onion_location = item.str("onion_location");
+            s.content_type = item.str("content_type");
+            s.content_hash = item.str("content_hash");
+            s.depth = static_cast<int>(item.num("depth", 0));
+            s.discovery_source = item.str("discovery_source", "import");
+            s.parent_url = item.str("parent_url");
+            s.artifacts_json = item.str("artifacts_json", "{}");
+
+            upsert_site(s);
+            res.sites_imported++;
+
+            const auto* words_val = item.get("words");
+            if (words_val && words_val->type == JsonVal::JArr && !words_val->arr.empty()) {
+                std::vector<std::string> words;
+                words.reserve(words_val->arr.size());
+                for (const auto& w : words_val->arr) {
+                    if (w.type == JsonVal::JStr && !w.sval.empty()) words.push_back(w.sval);
+                }
+                auto codes = register_keywords_batch(s.url, words);
+                res.keywords_linked += static_cast<int64_t>(codes.size());
+            }
+        }
+    }
+
+    if (queue_arr && queue_arr->type == JsonVal::JArr) {
+        for (const auto& q : queue_arr->arr) {
+            if (q.type != JsonVal::JObj) continue;
+            std::string url = q.str("url");
+            if (url.empty()) continue;
+            auto p = parse_and_canonicalize_url(url);
+            std::string host = q.str("host", p.valid ? p.host : url);
+            bool is_onion = q.boolean("is_onion", p.valid ? p.is_onion : false);
+            if (enqueue_url(url,
+                            host,
+                            is_onion,
+                            q.str("stage", "seed"),
+                            static_cast<int>(q.num("depth", 0)),
+                            static_cast<int>(q.num("priority", 100)),
+                            q.str("discovery_source", "import"),
+                            q.str("parent_url"))) {
+                res.queue_imported++;
+            }
+        }
+    }
+
+    res.ok = true;
+    return res;
 }
 
 } // namespace soulfinder

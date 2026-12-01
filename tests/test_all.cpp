@@ -199,6 +199,70 @@ void test_crawler_e2e() {
     std::cout << "[PASS] test_crawler_e2e\n";
 }
 
+void test_export_import_and_config() {
+    std::string conf_path = "/tmp/soulfinder_test.conf";
+    std::string db1 = "/tmp/soulfinder_test_exp1.db";
+    std::string db2 = "/tmp/soulfinder_test_exp2.db";
+    std::string bundle = "/tmp/soulfinder_test_bundle.json";
+    std::filesystem::remove(conf_path);
+    std::filesystem::remove(db1);
+    std::filesystem::remove(db2);
+    std::filesystem::remove(bundle);
+
+    Config c1 = Config::load_default();
+    c1.config_path = conf_path;
+    c1.max_depth = 7;
+    c1.threads = 8;
+    c1.include_clearnet_in_expand = true;
+    assert(c1.save());
+
+    Config c2;
+    assert(c2.load_from_file(conf_path));
+    assert(c2.max_depth == 7);
+    assert(c2.threads == 8);
+    assert(c2.include_clearnet_in_expand == true);
+
+    {
+        Storage s1(db1);
+        SiteRecord site;
+        site.url = "http://juhanurmihxlp77nkq76byazcldy2hlmovfu2epvl5ankdibsot4csyd.onion/";
+        site.host = "juhanurmihxlp77nkq76byazcldy2hlmovfu2epvl5ankdibsot4csyd.onion";
+        site.is_onion = true;
+        site.status = "online";
+        site.http_code = 200;
+        site.title = "Ahmia Search";
+        site.discovery_source = "scope:ahmia";
+        s1.upsert_site(site);
+        s1.register_keywords_batch(site.url, {"darkweb", "search", "tor"});
+        s1.enqueue_url("http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/",
+                       "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion",
+                       true, "seed", 0, 200, "scope:ddg");
+        assert(s1.export_json(bundle));
+    }
+
+    {
+        Storage s2(db2);
+        auto imp = s2.import_json(bundle);
+        assert(imp.ok);
+        assert(imp.sites_imported == 1);
+        assert(imp.keywords_linked == 3);
+        assert(imp.queue_imported == 1);
+
+        auto found = s2.search_keywords({"darkweb", "tor"}, true);
+        assert(found.size() == 1);
+        assert(found[0].title == "Ahmia Search");
+
+        auto next_q = s2.pop_next_queued();
+        assert(next_q.has_value());
+    }
+
+    std::filesystem::remove(conf_path);
+    std::filesystem::remove(db1);
+    std::filesystem::remove(db2);
+    std::filesystem::remove(bundle);
+    std::cout << "[PASS] test_export_import_and_config\n";
+}
+
 } // namespace
 
 int main() {
@@ -206,6 +270,7 @@ int main() {
     test_keyword_registry();
     test_parser();
     test_crawler_e2e();
+    test_export_import_and_config();
     std::cout << "All SoulFinder tests passed!\n";
     return 0;
 }
