@@ -926,25 +926,39 @@ std::vector<SiteRecord> Storage::search_keywords(const std::vector<std::string>&
         placeholders += "?";
     }
 
+    std::string having_clause = match_all ? " HAVING COUNT(DISTINCT ke.code) = ? " : "";
+
     std::string sql = R"SQL(
-        SELECT MIN(s.id), MIN(s.url), s.host, MAX(s.is_onion),
-               CASE WHEN SUM(CASE WHEN s.status='online' THEN 1 ELSE 0 END) > 0 THEN 'online' ELSE MIN(s.status) END,
-               MAX(s.http_code), MIN(s.latency_ms),
-               MAX(s.title), MAX(s.meta_description), MAX(s.server_header), MAX(s.onion_location),
-               MAX(s.content_type), MAX(s.content_hash), MIN(s.depth),
-               MIN(s.discovery_source), MIN(s.parent_url), MAX(s.artifacts_json),
-               MIN(s.first_seen), MAX(s.last_checked), MIN(s.fail_count),
-               COUNT(DISTINCT s.id) AS page_count
-        FROM sites s
-        JOIN keyword_children kc ON kc.site_id = s.id
-        JOIN keyword_entries ke ON ke.code = kc.code
-        WHERE ke.word IN ()SQL" + placeholders + R"SQL()
-        GROUP BY s.host
+        WITH matched_pages AS (
+            SELECT s.*, COUNT(DISTINCT ke.code) AS match_score
+            FROM sites s
+            JOIN keyword_children kc ON kc.site_id = s.id
+            JOIN keyword_entries ke ON ke.code = kc.code
+            WHERE ke.word IN ()SQL" + placeholders + R"SQL()
+            GROUP BY s.id
+            )SQL" + having_clause + R"SQL(
+        ),
+        ranked AS (
+            SELECT id, url, host, is_onion, status, http_code, latency_ms, title,
+                   meta_description, server_header, onion_location, content_type,
+                   content_hash, depth, discovery_source, parent_url, artifacts_json,
+                   first_seen, last_checked, fail_count, match_score,
+                   COUNT(*) OVER (PARTITION BY host) AS page_count,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY host
+                       ORDER BY (status = 'online') DESC, match_score DESC, length(url) ASC, id ASC
+                   ) AS rn
+            FROM matched_pages
+        )
+        SELECT id, url, host, is_onion, status, http_code, latency_ms, title,
+               meta_description, server_header, onion_location, content_type,
+               content_hash, depth, discovery_source, parent_url, artifacts_json,
+               first_seen, last_checked, fail_count, page_count
+        FROM ranked
+        WHERE rn = 1
+        ORDER BY (status = 'online') DESC, match_score DESC, id DESC
+        LIMIT ?;
     )SQL";
-    if (match_all) {
-        sql += " HAVING COUNT(DISTINCT ke.code) = ? ";
-    }
-    sql += " ORDER BY (SUM(CASE WHEN s.status='online' THEN 1 ELSE 0 END) > 0) DESC, COUNT(DISTINCT ke.code) DESC, MIN(s.id) DESC LIMIT ?;";
 
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(rdb, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return out;
