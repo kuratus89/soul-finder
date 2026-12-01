@@ -74,6 +74,7 @@ void Crawler::process_item(const QueueItem& item, CrawlProgressCb progress_cb) {
                                  ct_low.find("xml") != std::string::npos ||
                                  ct_low.find("json") != std::string::npos;
 
+        std::vector<QueueCandidate> to_queue;
         if (is_indexable_text) {
             ParsedUrl base = parse_and_canonicalize_url(item.url);
             ParsedPage page = parse_html_and_text(resp.body, base, cfg_.max_links_per_page);
@@ -91,17 +92,14 @@ void Crawler::process_item(const QueueItem& item, CrawlProgressCb progress_cb) {
                 stats_.keywords_registered += static_cast<int64_t>(kw_count);
             }
 
-            // Enqueue newly discovered links if within max_depth (-1 = infinite)
             if (cfg_.max_depth < 0 || item.depth < cfg_.max_depth) {
                 for (const auto& link : page.links) {
                     auto p = parse_and_canonicalize_url(link);
                     if (!p.valid) continue;
                     if (cfg_.onion_only_crawl && !p.is_onion) continue;
                     int prio = p.is_onion ? 120 : 80;
-                    if (storage_.enqueue_url(p.canonical(), p.host, p.is_onion, "crawl",
-                                             item.depth + 1, prio, "crawl", item.url)) {
-                        new_links++;
-                    }
+                    to_queue.push_back({p.canonical(), p.host, p.is_onion, "crawl",
+                                        item.depth + 1, prio, "crawl", item.url});
                 }
             }
         } else {
@@ -109,17 +107,18 @@ void Crawler::process_item(const QueueItem& item, CrawlProgressCb progress_cb) {
             storage_.record_site_check(site_id, site.status, site.http_code, site.latency_ms, resp.error_msg);
         }
 
-        // Enqueue Onion-Location mirror if advertised in headers
         if (!resp.onion_location.empty()) {
             for (const auto& ou : extract_onion_urls_from_text(resp.onion_location)) {
                 auto p = parse_and_canonicalize_url(ou);
                 if (p.valid && p.is_onion) {
-                    if (storage_.enqueue_url(p.canonical(), p.host, true, "hidden",
-                                             item.depth + 1, 240, "header:onion-location", item.url)) {
-                        new_links++;
-                    }
+                    to_queue.push_back({p.canonical(), p.host, true, "hidden",
+                                        item.depth + 1, 240, "header:onion-location", item.url});
                 }
             }
+        }
+
+        if (!to_queue.empty()) {
+            new_links = storage_.enqueue_urls_batch(to_queue);
         }
 
         stats_.online++;

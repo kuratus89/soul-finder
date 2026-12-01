@@ -48,6 +48,17 @@ struct QueueItem {
     int attempts = 0;
 };
 
+struct QueueCandidate {
+    std::string url;
+    std::string host;
+    bool is_onion = false;
+    std::string stage = "crawl";
+    int depth = 0;
+    int priority = 100;
+    std::string discovery_source;
+    std::string parent_url;
+};
+
 using Bytecode = std::vector<uint8_t>;
 
 // Encode a 1-based keyword ID into compact LEB128 varint bytecode (1-4 bytes).
@@ -98,6 +109,7 @@ public:
                      int priority,
                      const std::string& discovery_source,
                      const std::string& parent_url = "");
+    int enqueue_urls_batch(const std::vector<QueueCandidate>& items);
 
     std::optional<QueueItem> pop_next_queued();
     std::optional<QueueItem> pop_next_queued_for_host(const std::string& host);

@@ -274,6 +274,39 @@ bool Storage::enqueue_url(const std::string& url,
     return rc == SQLITE_DONE && sqlite3_changes(db_) > 0;
 }
 
+int Storage::enqueue_urls_batch(const std::vector<QueueCandidate>& items) {
+    if (items.empty()) return 0;
+    std::lock_guard<std::mutex> lock(mu_);
+    exec_sql("BEGIN IMMEDIATE;");
+    const char* sql = R"SQL(
+        INSERT OR IGNORE INTO crawl_queue
+        (url, host, is_onion, stage, depth, priority, discovery_source, parent_url, state)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued');
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    int inserted = 0;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+        for (const auto& it : items) {
+            sqlite3_reset(stmt);
+            sqlite3_clear_bindings(stmt);
+            sqlite3_bind_text(stmt, 1, it.url.c_str(), -1, SQLITE_STATIC);
+            sqlite3_bind_text(stmt, 2, it.host.c_str(), -1, SQLITE_STATIC);
+            sqlite3_bind_int(stmt, 3, it.is_onion ? 1 : 0);
+            sqlite3_bind_text(stmt, 4, it.stage.c_str(), -1, SQLITE_STATIC);
+            sqlite3_bind_int(stmt, 5, it.depth);
+            sqlite3_bind_int(stmt, 6, it.priority);
+            sqlite3_bind_text(stmt, 7, it.discovery_source.c_str(), -1, SQLITE_STATIC);
+            sqlite3_bind_text(stmt, 8, it.parent_url.c_str(), -1, SQLITE_STATIC);
+            if (sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db_) > 0) {
+                inserted++;
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+    exec_sql("COMMIT;");
+    return inserted;
+}
+
 std::optional<QueueItem> Storage::pop_next_queued() {
     return pop_next_queued_excluding({});
 }
