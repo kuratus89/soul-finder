@@ -145,28 +145,61 @@ void Crawler::process_item(const QueueItem& item, CrawlProgressCb progress_cb) {
 void Crawler::run(int max_pages, CrawlProgressCb progress_cb) {
     stop_requested_.store(false);
     storage_.reset_stuck_in_progress();
+    {
+        std::lock_guard<std::mutex> lk(host_mu_);
+        busy_hosts_.clear();
+    }
 
     int n_threads = std::max(1, cfg_.threads);
-    std::atomic<int> active_workers{0};
     std::vector<std::thread> workers;
     workers.reserve(n_threads);
 
     for (int t = 0; t < n_threads; ++t) {
-        workers.emplace_back([this, max_pages, &active_workers, &progress_cb]() {
+        workers.emplace_back([this, max_pages, &progress_cb]() {
+            std::string pinned_host;
+            auto release_pin = [&]() {
+                if (!pinned_host.empty()) {
+                    std::lock_guard<std::mutex> lk(host_mu_);
+                    busy_hosts_.erase(pinned_host);
+                    pinned_host.clear();
+                }
+            };
+
             while (!stop_requested_.load()) {
                 if (max_pages > 0 && stats_.processed.load() >= max_pages) break;
-                auto item = storage_.pop_next_queued();
-                if (!item.has_value()) {
-                    if (active_workers.load() > 0) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                        continue;
+
+                std::optional<QueueItem> item;
+                if (!pinned_host.empty()) {
+                    item = storage_.pop_next_queued_for_host(pinned_host);
+                    if (!item.has_value()) {
+                        release_pin();
                     }
-                    break;
                 }
-                active_workers.fetch_add(1);
+
+                if (!item.has_value()) {
+                    bool others_busy = false;
+                    {
+                        std::lock_guard<std::mutex> lk(host_mu_);
+                        item = storage_.pop_next_queued_excluding(busy_hosts_);
+                        if (item.has_value()) {
+                            busy_hosts_.insert(item->host);
+                            pinned_host = item->host;
+                        } else {
+                            others_busy = !busy_hosts_.empty();
+                        }
+                    }
+                    if (!item.has_value()) {
+                        if (others_busy) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                            continue;
+                        }
+                        break;
+                    }
+                }
+
                 process_item(*item, progress_cb);
-                active_workers.fetch_sub(1);
             }
+            release_pin();
         });
     }
 

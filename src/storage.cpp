@@ -194,6 +194,7 @@ void Storage::init_schema() {
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
         CREATE INDEX IF NOT EXISTS idx_queue_state_prio ON crawl_queue(state, priority DESC, id ASC);
+        CREATE INDEX IF NOT EXISTS idx_queue_host_state ON crawl_queue(host, state, priority DESC, id ASC);
 
         CREATE TABLE IF NOT EXISTS site_checks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -263,12 +264,16 @@ bool Storage::enqueue_url(const std::string& url,
 }
 
 std::optional<QueueItem> Storage::pop_next_queued() {
+    return pop_next_queued_excluding({});
+}
+
+std::optional<QueueItem> Storage::pop_next_queued_for_host(const std::string& host) {
     std::lock_guard<std::mutex> lock(mu_);
     exec_sql("BEGIN IMMEDIATE;");
     const char* sel = R"SQL(
         SELECT id, url, host, is_onion, stage, depth, priority, discovery_source, parent_url, state, attempts
         FROM crawl_queue
-        WHERE state = 'queued'
+        WHERE state = 'queued' AND host = ?
         ORDER BY priority DESC, id ASC
         LIMIT 1;
     )SQL";
@@ -276,6 +281,65 @@ std::optional<QueueItem> Storage::pop_next_queued() {
     if (sqlite3_prepare_v2(db_, sel, -1, &stmt, nullptr) != SQLITE_OK) {
         exec_sql("ROLLBACK;");
         return std::nullopt;
+    }
+    sqlite3_bind_text(stmt, 1, host.c_str(), -1, SQLITE_TRANSIENT);
+    std::optional<QueueItem> item;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        QueueItem q;
+        q.id = sqlite3_column_int64(stmt, 0);
+        q.url = col_text(stmt, 1);
+        q.host = col_text(stmt, 2);
+        q.is_onion = sqlite3_column_int(stmt, 3) != 0;
+        q.stage = col_text(stmt, 4);
+        q.depth = sqlite3_column_int(stmt, 5);
+        q.priority = sqlite3_column_int(stmt, 6);
+        q.discovery_source = col_text(stmt, 7);
+        q.parent_url = col_text(stmt, 8);
+        q.state = "in_progress";
+        q.attempts = sqlite3_column_int(stmt, 10) + 1;
+        item = q;
+    }
+    sqlite3_finalize(stmt);
+
+    if (item.has_value()) {
+        const char* upd = "UPDATE crawl_queue SET state='in_progress', attempts=attempts+1, updated_at=datetime('now') WHERE id=?;";
+        sqlite3_stmt* ustmt = nullptr;
+        if (sqlite3_prepare_v2(db_, upd, -1, &ustmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(ustmt, 1, item->id);
+            sqlite3_step(ustmt);
+            sqlite3_finalize(ustmt);
+        }
+    }
+    exec_sql("COMMIT;");
+    return item;
+}
+
+std::optional<QueueItem> Storage::pop_next_queued_excluding(const std::unordered_set<std::string>& busy_hosts) {
+    std::lock_guard<std::mutex> lock(mu_);
+    exec_sql("BEGIN IMMEDIATE;");
+    std::string sql = R"SQL(
+        SELECT id, url, host, is_onion, stage, depth, priority, discovery_source, parent_url, state, attempts
+        FROM crawl_queue
+        WHERE state = 'queued'
+    )SQL";
+    if (!busy_hosts.empty()) {
+        sql += " AND host NOT IN (";
+        for (size_t i = 0; i < busy_hosts.size(); ++i) {
+            if (i > 0) sql += ",";
+            sql += "?";
+        }
+        sql += ") ";
+    }
+    sql += " ORDER BY priority DESC, id ASC LIMIT 1;";
+
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+        exec_sql("ROLLBACK;");
+        return std::nullopt;
+    }
+    int idx = 1;
+    for (const auto& bh : busy_hosts) {
+        sqlite3_bind_text(stmt, idx++, bh.c_str(), -1, SQLITE_TRANSIENT);
     }
     std::optional<QueueItem> item;
     if (sqlite3_step(stmt) == SQLITE_ROW) {

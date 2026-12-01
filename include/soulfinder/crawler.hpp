@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace soulfinder {
 
@@ -47,6 +48,7 @@ private:
 
     std::mutex host_mu_;
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> host_last_hit_;
+    std::unordered_set<std::string> busy_hosts_;
 
     void enforce_politeness(const std::string& host);
     void process_item(const QueueItem& item, CrawlProgressCb progress_cb);

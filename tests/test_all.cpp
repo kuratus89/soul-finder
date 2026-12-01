@@ -202,6 +202,24 @@ void test_crawler_e2e() {
         auto unique = st.list_unique_sites("all", false, 50, 0);
         assert(unique.size() == 1);
         assert(unique[0].page_count == 2);
+
+        // Verify per-host exclusive queue popping
+        st.enqueue_url("http://hosta.example/1", "hosta.example", false, "crawl", 0, 100, "test");
+        st.enqueue_url("http://hosta.example/2", "hosta.example", false, "crawl", 0, 100, "test");
+        st.enqueue_url("http://hostb.example/1", "hostb.example", false, "crawl", 0, 100, "test");
+
+        std::unordered_set<std::string> busy;
+        auto q1 = st.pop_next_queued_excluding(busy);
+        assert(q1.has_value() && q1->host == "hosta.example");
+        busy.insert(q1->host);
+
+        // Second crawler must NOT get hosta.example/2; it must get hostb.example/1
+        auto q2 = st.pop_next_queued_excluding(busy);
+        assert(q2.has_value() && q2->host == "hostb.example");
+
+        // First crawler (owning hosta.example) gets hosta.example/2
+        auto q1_next = st.pop_next_queued_for_host("hosta.example");
+        assert(q1_next.has_value() && q1_next->url == "http://hosta.example/2");
     }
 
     stop_srv.store(true);

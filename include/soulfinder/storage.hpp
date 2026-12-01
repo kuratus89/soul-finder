@@ -5,6 +5,7 @@
 #include <optional>
 #include <sqlite3.h>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace soulfinder {
@@ -99,6 +100,8 @@ public:
                      const std::string& parent_url = "");
 
     std::optional<QueueItem> pop_next_queued();
+    std::optional<QueueItem> pop_next_queued_for_host(const std::string& host);
+    std::optional<QueueItem> pop_next_queued_excluding(const std::unordered_set<std::string>& busy_hosts);
     void mark_queue_done(int64_t queue_id);
     void mark_queue_failed(int64_t queue_id, bool requeue = false);
     void reset_stuck_in_progress();
