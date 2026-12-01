@@ -116,16 +116,29 @@ bool NetClient::check_tor_proxy() const {
     return ok;
 }
 
+struct ThreadCurl {
+    CURL* handle = nullptr;
+    ThreadCurl() { handle = curl_easy_init(); }
+    ~ThreadCurl() {
+        if (handle) {
+            curl_easy_cleanup(handle);
+            handle = nullptr;
+        }
+    }
+};
+
 HttpResponse NetClient::fetch_single(const std::string& url, bool use_tor, std::string& redirect_out) const {
     HttpResponse resp;
     resp.final_url = url;
     redirect_out.clear();
 
-    CURL* curl = curl_easy_init();
+    thread_local ThreadCurl tcurl;
+    CURL* curl = tcurl.handle;
     if (!curl) {
         resp.error_msg = "curl_easy_init failed";
         return resp;
     }
+    curl_easy_reset(curl);
 
     WriteCtx wctx{&resp.body, cfg_.max_response_bytes, false};
     HeaderCtx hctx;
@@ -137,6 +150,8 @@ HttpResponse NetClient::fetch_single(const std::string& url, bool use_tor, std::
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L); // Manual validated redirects only
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);       // Thread-safe timeouts
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, ""); // Allow gzip/deflate
+    curl_easy_setopt(curl, CURLOPT_DNS_CACHE_TIMEOUT, 300L); // Cache DNS 5 min per worker
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &wctx);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
@@ -185,7 +200,6 @@ HttpResponse NetClient::fetch_single(const std::string& url, bool use_tor, std::
         resp.error_msg = curl_easy_strerror(rc);
     }
 
-    curl_easy_cleanup(curl);
     return resp;
 }
 

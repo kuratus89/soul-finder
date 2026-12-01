@@ -134,9 +134,10 @@ void Crawler::process_item(const QueueItem& item, CrawlProgressCb progress_cb) {
 
     int done_cnt = ++stats_.processed;
     if (progress_cb) {
+        std::string err_note = (!resp.ok && !resp.error_msg.empty()) ? (" [" + resp.error_msg + "]") : "";
         progress_cb("[" + std::to_string(done_cnt) + "] " + site.status + " (" +
                     std::to_string(site.http_code) + ", " + std::to_string(site.latency_ms) + "ms) " +
-                    sanitize_for_terminal(site.url, 80) +
+                    sanitize_for_terminal(site.url, 80) + err_note +
                     " | kw_codes=" + std::to_string(kw_count) +
                     " | +links=" + std::to_string(new_links));
     }

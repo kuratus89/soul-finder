@@ -33,7 +33,7 @@ struct Config {
     size_t max_response_bytes = 2 * 1024 * 1024; // 2 MiB cap
     long max_redirects = 3;
     size_t max_links_per_page = 300;
-    int domain_delay_ms = 1500;
+    int domain_delay_ms = 200;
     std::string user_agent = "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0";
 
     // Official Search APIs (optional, for Google Custom Search & self-hosted SearXNG)
