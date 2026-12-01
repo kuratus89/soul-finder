@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #if __has_include(<ncursesw/ncurses.h>)
@@ -232,15 +233,36 @@ int TuiApp::run() {
     bool tor_up = NetClient(cfg_).check_tor_proxy();
     bool running = true;
 
+    Stats st{};
+    std::vector<SiteRecord> sites;
+    std::vector<KeywordEntry> kw_list;
+    bool force_refresh_data = true;
+    auto last_db_refresh = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+
     while (running) {
         join_bg_if_done();
-        timeout((crawl_active.load() || expand_active.load()) ? 400 : -1);
+        timeout((crawl_active.load() || expand_active.load()) ? 500 : -1);
+
+        auto now = std::chrono::steady_clock::now();
+        bool need_db = force_refresh_data ||
+                       (now - last_db_refresh >= std::chrono::seconds(2));
+        if (need_db) {
+            st = storage_.get_stats();
+            if (active_tab == 0) {
+                std::string f = filters[filter_idx];
+                bool onion_only = (f == "onion");
+                std::string st_filter = onion_only ? "all" : f;
+                sites = storage_.list_unique_sites(st_filter, onion_only, 200, 0);
+            } else if (active_tab == 2) {
+                kw_list = storage_.list_top_keywords(200);
+            }
+            last_db_refresh = now;
+            force_refresh_data = false;
+        }
 
         int max_y, max_x;
         getmaxyx(stdscr, max_y, max_x);
         erase();
-
-        Stats st = storage_.get_stats();
 
         // Header bar
         attron(COLOR_PAIR(5));
@@ -271,15 +293,10 @@ int TuiApp::run() {
         int list_top = 4;
         int list_height = std::max(1, max_y - 7);
 
-        std::vector<SiteRecord> sites;
-        std::vector<KeywordEntry> kw_list;
         std::vector<SettingItem> settings_list;
 
         if (active_tab == 0) {
             std::string f = filters[filter_idx];
-            bool onion_only = (f == "onion");
-            std::string st_filter = onion_only ? "all" : f;
-            sites = storage_.list_unique_sites(st_filter, onion_only, 200, 0);
             mvprintw(3, 1, "Unique Sites [%s] ('f' filter, 'm' mode=%s) | Showing %zu sites | 'x'/'i' Exp/Imp",
                      f.c_str(), cfg_.darkweb_mode ? "DARKWEB" : "NORMAL", sites.size());
             if (selected >= static_cast<int>(sites.size())) selected = std::max(0, static_cast<int>(sites.size()) - 1);
@@ -333,7 +350,6 @@ int TuiApp::run() {
                 if (start + i == selected) attroff(A_REVERSE);
             }
         } else if (active_tab == 2) {
-            kw_list = storage_.list_top_keywords(200);
             mvprintw(3, 1, "Keyword-to-Code Registry (Total: %lld words -> codes)", static_cast<long long>(st.total_keywords));
             if (selected >= static_cast<int>(kw_list.size())) selected = std::max(0, static_cast<int>(kw_list.size()) - 1);
             int start = std::max(0, selected - list_height / 2);
@@ -388,9 +404,9 @@ int TuiApp::run() {
             stop_bg_crawler(true);
             running = false;
         } else if (ch >= '1' && ch <= '5') {
-            active_tab = ch - '1'; selected = 0;
+            active_tab = ch - '1'; selected = 0; force_refresh_data = true;
         } else if (ch == '\t') {
-            active_tab = (active_tab + 1) % 5; selected = 0;
+            active_tab = (active_tab + 1) % 5; selected = 0; force_refresh_data = true;
         } else if (ch == KEY_DOWN || ch == 'j') {
             selected++;
         } else if (ch == KEY_UP || ch == 'k') {
@@ -398,6 +414,7 @@ int TuiApp::run() {
         } else if ((ch == 'f' || ch == 'F') && active_tab == 0) {
             filter_idx = (filter_idx + 1) % 4;
             selected = 0;
+            force_refresh_data = true;
         } else if (ch == '\n' || ch == KEY_ENTER || ch == ' ') {
             if (active_tab == 0 && selected < static_cast<int>(sites.size())) {
                 auto codes = storage_.get_host_codes(sites[selected].host, 200);
