@@ -7,6 +7,9 @@
 #include "soulfinder/storage.hpp"
 #include "soulfinder/tui.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <csignal>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -15,6 +18,14 @@
 using namespace soulfinder;
 
 namespace {
+
+std::atomic<Crawler*> g_active_crawler{nullptr};
+
+void handle_sigint(int) {
+    if (Crawler* c = g_active_crawler.load()) {
+        c->stop();
+    }
+}
 
 void print_help() {
     std::cout << R"(SoulFinder v0.1.0 - Fast C++20 Darkweb (.onion) Crawler & Keyword-Code Indexer
@@ -134,9 +145,13 @@ int main(int argc, char** argv) {
             if (args[i] == "--max") max_pages = std::stoi(args[i + 1]);
         }
         Crawler crawler(cfg, storage, net);
+        g_active_crawler.store(&crawler);
+        std::signal(SIGINT, handle_sigint);
+        std::signal(SIGTERM, handle_sigint);
         crawler.run(max_pages, [](const std::string& msg) {
             std::cout << msg << "\n";
         });
+        g_active_crawler.store(nullptr);
         std::cout << "Done. Processed=" << crawler.stats().processed.load()
                   << " Online=" << crawler.stats().online.load()
                   << " Down=" << crawler.stats().down.load()
@@ -292,8 +307,8 @@ int main(int argc, char** argv) {
             const std::string& k = args[2];
             const std::string& v = args[3];
             auto as_bool = [](const std::string& s) { return s == "1" || s == "true" || s == "yes"; };
-            if (k == "max_depth") cfg.max_depth = std::stoi(v);
-            else if (k == "threads") cfg.threads = std::stoi(v);
+            if (k == "max_depth") cfg.max_depth = std::clamp(std::stoi(v), 0, 20);
+            else if (k == "threads") cfg.threads = std::clamp(std::stoi(v), 1, 64);
             else if (k == "crawl_batch_limit") cfg.crawl_batch_limit = std::stoi(v);
             else if (k == "domain_delay_ms") cfg.domain_delay_ms = std::stoi(v);
             else if (k == "tor_socks_host") cfg.tor_socks_host = v;

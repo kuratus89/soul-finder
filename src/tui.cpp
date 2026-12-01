@@ -6,6 +6,9 @@
 #include "soulfinder/security.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
+#include <mutex>
 #if __has_include(<ncursesw/ncurses.h>)
 #include <ncursesw/ncurses.h>
 #else
@@ -13,6 +16,7 @@
 #endif
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace soulfinder {
@@ -20,6 +24,7 @@ namespace soulfinder {
 namespace {
 
 std::string prompt_input(int max_y, int max_x, const std::string& label) {
+    timeout(-1); // Block while user types
     echo();
     curs_set(1);
     mvhline(max_y - 2, 0, ' ', max_x);
@@ -98,8 +103,8 @@ struct SettingItem {
 std::vector<SettingItem> build_settings_list(const Config& cfg) {
     return {
         {"max_depth", "Max Crawl Depth (0-20)", std::to_string(cfg.max_depth), false},
-        {"threads", "Crawler Threads (1-64)", std::to_string(cfg.threads), false},
-        {"crawl_batch_limit", "TUI Crawl Batch Limit (0=all)", std::to_string(cfg.crawl_batch_limit), false},
+        {"threads", "Concurrent Crawlers (1-64)", std::to_string(cfg.threads), false},
+        {"crawl_batch_limit", "Crawl Batch Limit (0=unlimited)", std::to_string(cfg.crawl_batch_limit), false},
         {"domain_delay_ms", "Per-Host Politeness Delay (ms)", std::to_string(cfg.domain_delay_ms), false},
         {"max_links_per_page", "Max Links Per Page", std::to_string(cfg.max_links_per_page), false},
         {"max_response_bytes", "Max Response Size (bytes)", std::to_string(cfg.max_response_bytes), false},
@@ -169,15 +174,51 @@ int TuiApp::run() {
     std::string search_query;
     std::vector<SiteRecord> search_results;
     std::vector<KeywordEntry> search_matched_entries;
+    std::mutex log_mu;
     std::vector<std::string> action_logs = {
         "SoulFinder C++20 TUI ready.",
-        "Press 'e' to run Stage 1 (expand scope with your keywords), 'c' to crawl, 'x'/'i' to export/import."
+        "Press 'e' Stage 1 expand, 'c' Start crawlers, 's' Stop crawlers, 't' Set concurrent crawlers."
+    };
+    auto push_log = [&](const std::string& msg) {
+        std::lock_guard<std::mutex> lk(log_mu);
+        action_logs.push_back(msg);
+        if (action_logs.size() > 500) {
+            action_logs.erase(action_logs.begin(), action_logs.begin() + 100);
+        }
+    };
+
+    std::atomic<bool> crawl_active{false};
+    std::unique_ptr<NetClient> bg_net;
+    std::unique_ptr<Crawler> bg_crawler;
+    std::thread bg_thread;
+
+    auto join_bg_if_done = [&]() {
+        if (!crawl_active.load() && bg_thread.joinable()) {
+            bg_thread.join();
+            bg_crawler.reset();
+            bg_net.reset();
+        }
+    };
+
+    auto stop_bg_crawler = [&](bool wait_join) {
+        if (bg_crawler) {
+            bg_crawler->stop();
+        }
+        if (wait_join && bg_thread.joinable()) {
+            bg_thread.join();
+            bg_crawler.reset();
+            bg_net.reset();
+            crawl_active.store(false);
+        }
     };
 
     bool tor_up = NetClient(cfg_).check_tor_proxy();
     bool running = true;
 
     while (running) {
+        join_bg_if_done();
+        timeout(crawl_active.load() ? 400 : -1);
+
         int max_y, max_x;
         getmaxyx(stdscr, max_y, max_x);
         erase();
@@ -187,8 +228,10 @@ int TuiApp::run() {
         // Header bar
         attron(COLOR_PAIR(5));
         mvhline(0, 0, ' ', max_x);
-        mvprintw(0, 1, " SOULFINDER v0.1 | TOR:%s | Sites:%lld (Up:%lld Dn:%lld .onion:%lld) | Q:%lld | KW:%lld ",
+        mvprintw(0, 1, " SOULFINDER | TOR:%s | CRAWL:%s(%dx) | Sites:%lld (Up:%lld Dn:%lld .onion:%lld) | Q:%lld | KW:%lld ",
                  tor_up ? "UP" : "DOWN",
+                 crawl_active.load() ? "RUN" : "IDLE",
+                 cfg_.threads,
                  static_cast<long long>(st.total_sites),
                  static_cast<long long>(st.online_sites),
                  static_cast<long long>(st.down_sites),
@@ -285,7 +328,8 @@ int TuiApp::run() {
                 if (start + i == selected) attroff(A_REVERSE);
             }
         } else if (active_tab == 3) {
-            mvprintw(3, 1, "Activity Log ('e':Expand  'h':Hidden  'c':Crawl  'r':Recheck  'x':Export  'i':Import)");
+            mvprintw(3, 1, "Activity Log ('e':Expand  'h':Hidden  'c':Start  's':Stop  't':Threads=%d  'r':Recheck  'x'/'i':Exp/Imp)", cfg_.threads);
+            std::lock_guard<std::mutex> lk(log_mu);
             int start = std::max(0, static_cast<int>(action_logs.size()) - list_height);
             for (int i = 0; i < list_height && (start + i) < static_cast<int>(action_logs.size()); ++i) {
                 mvprintw(list_top + i, 1, "%s",
@@ -312,12 +356,16 @@ int TuiApp::run() {
         // Footer
         mvhline(max_y - 3, 0, ACS_HLINE, max_x);
         attron(COLOR_PAIR(1));
-        mvprintw(max_y - 1, 1, "1-5:Tab  j/k:Move  Enter:Select  /:Search  e:Expand  h:Hidden  c:Crawl  r:Recheck  x:Export  i:Import  q:Quit");
+        mvprintw(max_y - 1, 1, "1-5:Tab  /:Search  e:Expand  c:StartCrawl  s:StopCrawl  t:Crawlers(%d)  h:Hidden  x:Export  i:Import  q:Quit", cfg_.threads);
         attroff(COLOR_PAIR(1));
         refresh();
 
         int ch = getch();
+        if (ch == ERR) {
+            continue; // Periodic refresh while background crawler is running
+        }
         if (ch == 'q' || ch == 'Q') {
+            stop_bg_crawler(true);
             running = false;
         } else if (ch >= '1' && ch <= '5') {
             active_tab = ch - '1'; selected = 0;
@@ -364,12 +412,12 @@ int TuiApp::run() {
             std::string kw = prompt_input(max_y, max_x, "Stage 1 Keywords (adds newly found sites to queue)");
             if (!kw.empty()) {
                 active_tab = 3;
-                action_logs.push_back("Running Stage 1 scope expansion for: " + kw + " ...");
+                push_log("Running Stage 1 scope expansion for: " + kw + " ...");
                 NetClient net(cfg_);
                 ScopeExpander expander(cfg_, storage_, net);
                 auto res = expander.expand(kw, true, true, cfg_.include_clearnet_in_expand);
-                for (const auto& l : res.logs) action_logs.push_back(l);
-                action_logs.push_back("Queued +" + std::to_string(res.urls_discovered) + " new URLs.");
+                for (const auto& l : res.logs) push_log(l);
+                push_log("Queued +" + std::to_string(res.urls_discovered) + " new URLs.");
                 tor_up = net.check_tor_proxy();
             }
         } else if (ch == 'h') {
@@ -380,36 +428,65 @@ int TuiApp::run() {
             auto r1 = hd.mine_ct_logs(kw);
             auto r2 = hd.mine_osint_leaks(kw);
             auto r3 = hd.probe_known_onion_ports(10);
-            for (const auto& l : r1.logs) action_logs.push_back(l);
-            for (const auto& l : r2.logs) action_logs.push_back(l);
-            for (const auto& l : r3.logs) action_logs.push_back(l);
+            for (const auto& l : r1.logs) push_log(l);
+            for (const auto& l : r2.logs) push_log(l);
+            for (const auto& l : r3.logs) push_log(l);
         } else if (ch == 'c') {
             active_tab = 3;
-            action_logs.push_back("Starting crawler (batch=" + std::to_string(cfg_.crawl_batch_limit) +
-                                  ", max_depth=" + std::to_string(cfg_.max_depth) + ")...");
-            NetClient net(cfg_);
-            Crawler crawler(cfg_, storage_, net);
-            crawler.run(cfg_.crawl_batch_limit, [&](const std::string& msg) {
-                action_logs.push_back(msg);
-            });
-            action_logs.push_back("Crawl batch finished.");
+            if (crawl_active.load()) {
+                push_log("[info] Crawlers already running (" + std::to_string(cfg_.threads) + " threads). Press 's' to stop.");
+            } else {
+                join_bg_if_done();
+                push_log("[start] Launching " + std::to_string(cfg_.threads) +
+                         " concurrent crawler(s) (batch=" + std::to_string(cfg_.crawl_batch_limit) +
+                         ", max_depth=" + std::to_string(cfg_.max_depth) + ")...");
+                bg_net = std::make_unique<NetClient>(cfg_);
+                bg_crawler = std::make_unique<Crawler>(cfg_, storage_, *bg_net);
+                crawl_active.store(true);
+                int batch = cfg_.crawl_batch_limit;
+                bg_thread = std::thread([&, batch]() {
+                    bg_crawler->run(batch, [&](const std::string& msg) {
+                        push_log(msg);
+                    });
+                    push_log("[done] Crawlers stopped. Processed=" +
+                             std::to_string(bg_crawler->stats().processed.load()) +
+                             " Online=" + std::to_string(bg_crawler->stats().online.load()) +
+                             " Down=" + std::to_string(bg_crawler->stats().down.load()));
+                    crawl_active.store(false);
+                });
+            }
+        } else if (ch == 's') {
+            active_tab = 3;
+            if (crawl_active.load()) {
+                push_log("[stop] Stopping crawlers gracefully (finishing in-flight requests)...");
+                stop_bg_crawler(false);
+            } else {
+                push_log("[info] No crawlers currently running.");
+            }
+        } else if (ch == 't') {
+            std::string val = prompt_input(max_y, max_x, "Number of concurrent crawlers (1-64)");
+            if (!val.empty()) {
+                apply_setting(cfg_, "threads", val);
+                push_log("[config] Concurrent crawlers set to " + std::to_string(cfg_.threads) +
+                         (crawl_active.load() ? " (takes effect on next Start)" : ""));
+            }
         } else if (ch == 'r') {
             active_tab = 3;
-            action_logs.push_back("Rechecking known sites (up to 20)...");
+            push_log("Rechecking known sites (up to 20)...");
             NetClient net(cfg_);
             Crawler crawler(cfg_, storage_, net);
             int n = crawler.recheck_sites(20, [&](const std::string& msg) {
-                action_logs.push_back(msg);
+                push_log(msg);
             });
-            action_logs.push_back("Rechecked " + std::to_string(n) + " sites.");
+            push_log("Rechecked " + std::to_string(n) + " sites.");
         } else if (ch == 'x') {
             std::string path = prompt_input(max_y, max_x, "Export single-file bundle path (e.g. backup.json)");
             if (!path.empty()) {
                 active_tab = 3;
                 if (storage_.export_json(path)) {
-                    action_logs.push_back("[ok] Exported all sites, keywords, and queue to: " + path);
+                    push_log("[ok] Exported all sites, keywords, and queue to: " + path);
                 } else {
-                    action_logs.push_back("[fail] Could not write export file: " + path);
+                    push_log("[fail] Could not write export file: " + path);
                 }
             }
         } else if (ch == 'i') {
@@ -418,11 +495,11 @@ int TuiApp::run() {
                 active_tab = 3;
                 auto res = storage_.import_json(path);
                 if (res.ok) {
-                    action_logs.push_back("[ok] Imported " + std::to_string(res.sites_imported) + " sites, " +
-                                          std::to_string(res.keywords_linked) + " keyword links, +" +
-                                          std::to_string(res.queue_imported) + " queued URLs from " + path);
+                    push_log("[ok] Imported " + std::to_string(res.sites_imported) + " sites, " +
+                             std::to_string(res.keywords_linked) + " keyword links, +" +
+                             std::to_string(res.queue_imported) + " queued URLs from " + path);
                 } else {
-                    action_logs.push_back("[fail] Import error: " + res.error);
+                    push_log("[fail] Import error: " + res.error);
                 }
             }
         }
