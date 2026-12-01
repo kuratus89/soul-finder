@@ -317,21 +317,29 @@ int main(int argc, char** argv) {
             const std::string& k = args[2];
             const std::string& v = args[3];
             auto as_bool = [](const std::string& s) { return s == "1" || s == "true" || s == "yes"; };
-            if (k == "max_depth") cfg.max_depth = std::clamp(std::stoi(v), -1, 100);
-            else if (k == "threads") cfg.threads = std::clamp(std::stoi(v), 1, 64);
-            else if (k == "crawl_batch_limit") cfg.crawl_batch_limit = std::stoi(v);
-            else if (k == "domain_delay_ms") cfg.domain_delay_ms = std::stoi(v);
+            if (k == "max_depth") cfg.max_depth = std::max(-1, std::stoi(v));
+            else if (k == "threads") cfg.threads = std::max(1, std::stoi(v));
+            else if (k == "crawl_batch_limit") cfg.crawl_batch_limit = std::max(0, std::stoi(v));
+            else if (k == "domain_delay_ms") cfg.domain_delay_ms = std::max(0, std::stoi(v));
+            else if (k == "darkweb_mode") {
+                cfg.darkweb_mode = as_bool(v);
+                cfg.onion_only_crawl = cfg.darkweb_mode;
+                cfg.include_clearnet_in_expand = !cfg.darkweb_mode;
+            }
             else if (k == "tor_socks_host") cfg.tor_socks_host = v;
             else if (k == "tor_socks_port") cfg.tor_socks_port = static_cast<uint16_t>(std::stoi(v));
             else if (k == "strict_tor_only") cfg.strict_tor_only = as_bool(v);
             else if (k == "onion_only_crawl") cfg.onion_only_crawl = as_bool(v);
             else if (k == "include_clearnet_in_expand") cfg.include_clearnet_in_expand = as_bool(v);
             else if (k == "allow_onion_to_clearnet_redirect") cfg.allow_onion_to_clearnet_redirect = as_bool(v);
-            else if (k == "connect_timeout_sec") cfg.connect_timeout_sec = std::stol(v);
-            else if (k == "request_timeout_sec") cfg.request_timeout_sec = std::stol(v);
+            else if (k == "connect_timeout_sec") cfg.connect_timeout_sec = std::max(1L, std::stol(v));
+            else if (k == "request_timeout_sec") cfg.request_timeout_sec = std::max(1L, std::stol(v));
             else if (k == "max_response_bytes") cfg.max_response_bytes = std::stoull(v);
-            else if (k == "max_redirects") cfg.max_redirects = std::stol(v);
+            else if (k == "max_redirects") cfg.max_redirects = std::max(0L, std::stol(v));
             else if (k == "max_links_per_page") cfg.max_links_per_page = std::stoull(v);
+            else if (k == "google_api_key") cfg.google_api_key = v;
+            else if (k == "google_cx") cfg.google_cx = v;
+            else if (k == "searxng_url") cfg.searxng_url = v;
             else if (k == "user_agent") cfg.user_agent = v;
             else {
                 std::cerr << "Unknown config key: " << k << "\n";

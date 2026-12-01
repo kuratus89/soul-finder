@@ -105,12 +105,12 @@ struct SettingItem {
 std::vector<SettingItem> build_settings_list(const Config& cfg) {
     return {
         {"darkweb_mode", "Darkweb Mode (true=.onion, false=normal)", cfg.darkweb_mode ? "true" : "false", true},
-        {"max_depth", "Max Crawl Depth (-1=infinite, 0-100)", std::to_string(cfg.max_depth), false},
-        {"threads", "Concurrent Crawlers (1-64)", std::to_string(cfg.threads), false},
+        {"max_depth", "Max Crawl Depth (-1=infinite)", std::to_string(cfg.max_depth), false},
+        {"threads", "Concurrent Crawlers (no max)", std::to_string(cfg.threads), false},
         {"crawl_batch_limit", "Crawl Batch Limit (0=continuous)", std::to_string(cfg.crawl_batch_limit), false},
         {"domain_delay_ms", "Per-Host Politeness Delay (ms)", std::to_string(cfg.domain_delay_ms), false},
-        {"max_links_per_page", "Max Links Per Page", std::to_string(cfg.max_links_per_page), false},
-        {"max_response_bytes", "Max Response Size (bytes)", std::to_string(cfg.max_response_bytes), false},
+        {"max_links_per_page", "Max Links Per Page (0=unlimited)", std::to_string(cfg.max_links_per_page), false},
+        {"max_response_bytes", "Max Response Size bytes (0=unlim)", std::to_string(cfg.max_response_bytes), false},
         {"connect_timeout_sec", "Connect Timeout (sec)", std::to_string(cfg.connect_timeout_sec), false},
         {"request_timeout_sec", "Request Timeout (sec)", std::to_string(cfg.request_timeout_sec), false},
         {"max_redirects", "Max Redirect Hops", std::to_string(cfg.max_redirects), false},
@@ -120,6 +120,9 @@ std::vector<SettingItem> build_settings_list(const Config& cfg) {
         {"onion_only_crawl", "Onion-Only Recursive Crawl", cfg.onion_only_crawl ? "true" : "false", true},
         {"include_clearnet_in_expand", "Include Clearnet in Stage 1", cfg.include_clearnet_in_expand ? "true" : "false", true},
         {"allow_onion_to_clearnet_redirect", "Allow .onion -> Clearnet Redirect", cfg.allow_onion_to_clearnet_redirect ? "true" : "false", true},
+        {"google_api_key", "Google Custom Search API Key", cfg.google_api_key.empty() ? "(not set)" : cfg.google_api_key, false},
+        {"google_cx", "Google Search Engine ID (cx)", cfg.google_cx.empty() ? "(not set)" : cfg.google_cx, false},
+        {"searxng_url", "Self-Hosted SearXNG URL", cfg.searxng_url.empty() ? "(not set)" : cfg.searxng_url, false},
         {"user_agent", "HTTP User-Agent", cfg.user_agent, false}
     };
 }
@@ -131,21 +134,24 @@ void apply_setting(Config& cfg, const std::string& key, const std::string& val) 
             cfg.onion_only_crawl = cfg.darkweb_mode;
             cfg.include_clearnet_in_expand = !cfg.darkweb_mode;
         }
-        else if (key == "max_depth") cfg.max_depth = std::clamp(std::stoi(val), -1, 100);
-        else if (key == "threads") cfg.threads = std::clamp(std::stoi(val), 1, 64);
-        else if (key == "crawl_batch_limit") cfg.crawl_batch_limit = std::clamp(std::stoi(val), 0, 1000000);
-        else if (key == "domain_delay_ms") cfg.domain_delay_ms = std::clamp(std::stoi(val), 0, 60000);
-        else if (key == "max_links_per_page") cfg.max_links_per_page = std::clamp<size_t>(std::stoull(val), 10, 5000);
-        else if (key == "max_response_bytes") cfg.max_response_bytes = std::clamp<size_t>(std::stoull(val), 4096, 50 * 1024 * 1024);
-        else if (key == "connect_timeout_sec") cfg.connect_timeout_sec = std::clamp(std::stol(val), 1L, 120L);
-        else if (key == "request_timeout_sec") cfg.request_timeout_sec = std::clamp(std::stol(val), 1L, 300L);
-        else if (key == "max_redirects") cfg.max_redirects = std::clamp(std::stol(val), 0L, 10L);
+        else if (key == "max_depth") cfg.max_depth = std::max(-1, std::stoi(val));
+        else if (key == "threads") cfg.threads = std::max(1, std::stoi(val));
+        else if (key == "crawl_batch_limit") cfg.crawl_batch_limit = std::max(0, std::stoi(val));
+        else if (key == "domain_delay_ms") cfg.domain_delay_ms = std::max(0, std::stoi(val));
+        else if (key == "max_links_per_page") cfg.max_links_per_page = std::stoull(val);
+        else if (key == "max_response_bytes") cfg.max_response_bytes = std::stoull(val);
+        else if (key == "connect_timeout_sec") cfg.connect_timeout_sec = std::max(1L, std::stol(val));
+        else if (key == "request_timeout_sec") cfg.request_timeout_sec = std::max(1L, std::stol(val));
+        else if (key == "max_redirects") cfg.max_redirects = std::max(0L, std::stol(val));
         else if (key == "tor_socks_host" && !val.empty()) cfg.tor_socks_host = val;
         else if (key == "tor_socks_port") cfg.tor_socks_port = static_cast<uint16_t>(std::clamp(std::stoi(val), 1, 65535));
         else if (key == "strict_tor_only") cfg.strict_tor_only = !cfg.strict_tor_only;
         else if (key == "onion_only_crawl") cfg.onion_only_crawl = !cfg.onion_only_crawl;
         else if (key == "include_clearnet_in_expand") cfg.include_clearnet_in_expand = !cfg.include_clearnet_in_expand;
         else if (key == "allow_onion_to_clearnet_redirect") cfg.allow_onion_to_clearnet_redirect = !cfg.allow_onion_to_clearnet_redirect;
+        else if (key == "google_api_key") cfg.google_api_key = (val == "clear" || val == "-") ? "" : val;
+        else if (key == "google_cx") cfg.google_cx = (val == "clear" || val == "-") ? "" : val;
+        else if (key == "searxng_url") cfg.searxng_url = (val == "clear" || val == "-") ? "" : val;
         else if (key == "user_agent" && !val.empty()) cfg.user_agent = val;
     } catch (...) {
         // Ignore invalid numeric input

@@ -36,6 +36,11 @@ struct Config {
     int domain_delay_ms = 1500;
     std::string user_agent = "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0";
 
+    // Official Search APIs (optional, for Google Custom Search & self-hosted SearXNG)
+    std::string google_api_key;
+    std::string google_cx;
+    std::string searxng_url;
+
     // Hidden discovery probing
     std::vector<uint16_t> probe_ports = {80, 443, 8080, 8443};
     std::vector<std::string> probe_paths = {"/robots.txt", "/sitemap.xml", "/.well-known/security.txt"};

@@ -29,7 +29,7 @@ struct WriteCtx {
 size_t write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* ctx = static_cast<WriteCtx*>(userdata);
     size_t total = size * nmemb;
-    if (ctx->body->size() + total > ctx->max_bytes) {
+    if (ctx->max_bytes > 0 && ctx->body->size() + total > ctx->max_bytes) {
         size_t take = ctx->max_bytes - ctx->body->size();
         ctx->body->append(ptr, take);
         ctx->overflow = true;

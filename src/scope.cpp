@@ -103,7 +103,23 @@ ScopeResult ScopeExpander::expand(const std::string& keywords,
 
     std::vector<Engine> engines;
     if (search_clearnet) {
-        // Major Clearnet Search Engines
+        // Official Google Custom Search JSON API (when google_api_key & google_cx are configured)
+        if (!cfg_.google_api_key.empty() && !cfg_.google_cx.empty()) {
+            std::string gq = include_clearnet_results ? enc_kw : enc_dot_onion_kw;
+            std::string base_gapi = "https://www.googleapis.com/customsearch/v1?key=" +
+                                    NetClient::url_encode(cfg_.google_api_key) +
+                                    "&cx=" + NetClient::url_encode(cfg_.google_cx) +
+                                    "&q=" + gq + "&num=10";
+            engines.push_back({"google-api-p1", base_gapi, false});
+            engines.push_back({"google-api-p2", base_gapi + "&start=11", false});
+        }
+        // Self-hosted SearXNG JSON API (when searxng_url is configured)
+        if (!cfg_.searxng_url.empty()) {
+            std::string sx = cfg_.searxng_url;
+            while (!sx.empty() && sx.back() == '/') sx.pop_back();
+            engines.push_back({"searxng-json", sx + "/search?q=" + (include_clearnet_results ? enc_kw : enc_onion_kw) + "&format=json", false});
+        }
+        // Clearnet Search Engines & OSINT Sources
         engines.push_back({"google-web", "https://www.google.com/search?q=" + enc_kw + "&num=20", false});
         engines.push_back({"google-onion", "https://www.google.com/search?q=" + enc_dot_onion_kw + "&num=20", false});
         engines.push_back({"bing-web", "https://www.bing.com/search?q=" + enc_kw, false});
@@ -221,7 +237,8 @@ ScopeResult ScopeExpander::expand(const std::string& keywords,
 
                 if (resp.content_type.find("json") != std::string::npos || eng.name == "reddit" ||
                     eng.name == "github-repos" || eng.name == "wikipedia" ||
-                    eng.name == "hackernews" || eng.name == "qwant") {
+                    eng.name == "hackernews" || eng.name == "qwant" ||
+                    eng.name.starts_with("google-api") || eng.name == "searxng-json") {
                     size_t pos = 0;
                     while ((pos = resp.body.find("https://", pos)) != std::string::npos) {
                         size_t end = pos;

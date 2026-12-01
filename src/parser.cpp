@@ -165,7 +165,7 @@ ParsedPage parse_html_and_text(const std::string& body,
             else if (tag_head.starts_with("/title")) in_title = false;
             else if (!in_script && !in_style) {
                 if (tag_head.starts_with("a ") || tag_head.starts_with("area ")) {
-                    if (page.links.size() < max_links) {
+                    if (max_links == 0 || page.links.size() < max_links) {
                         std::string href = decode_basic_entities(extract_attr(tag, "href"));
                         if (!href.empty()) {
                             if (auto resolved = resolve_url(base_url, href)) {
@@ -199,7 +199,7 @@ ParsedPage parse_html_and_text(const std::string& body,
     page.title = sanitize_for_terminal(decode_basic_entities(title_buf), 200);
     page.onion_urls = extract_onion_urls_from_text(body);
     for (const auto& ou : page.onion_urls) {
-        if (page.links.size() < max_links && seen_links.insert(ou).second) {
+        if ((max_links == 0 || page.links.size() < max_links) && seen_links.insert(ou).second) {
             page.links.push_back(ou);
         }
     }

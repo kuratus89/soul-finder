@@ -68,16 +68,19 @@ bool Config::load_from_file(const std::string& path) {
             else if (k == "onion_only_crawl") onion_only_crawl = parse_bool(v);
             else if (k == "include_clearnet_in_expand") include_clearnet_in_expand = parse_bool(v);
             else if (k == "allow_onion_to_clearnet_redirect") allow_onion_to_clearnet_redirect = parse_bool(v);
-            else if (k == "threads") threads = std::clamp(std::stoi(v), 1, 64);
-            else if (k == "max_depth") max_depth = std::clamp(std::stoi(v), -1, 100);
-            else if (k == "crawl_batch_limit") crawl_batch_limit = std::clamp(std::stoi(v), 0, 1000000);
-            else if (k == "connect_timeout_sec") connect_timeout_sec = std::clamp(std::stol(v), 1L, 120L);
-            else if (k == "request_timeout_sec") request_timeout_sec = std::clamp(std::stol(v), 1L, 300L);
-            else if (k == "max_response_bytes") max_response_bytes = std::clamp<size_t>(std::stoull(v), 4096, 50 * 1024 * 1024);
-            else if (k == "max_redirects") max_redirects = std::clamp(std::stol(v), 0L, 10L);
-            else if (k == "max_links_per_page") max_links_per_page = std::clamp<size_t>(std::stoull(v), 10, 5000);
-            else if (k == "domain_delay_ms") domain_delay_ms = std::clamp(std::stoi(v), 0, 60000);
+            else if (k == "threads") threads = std::max(1, std::stoi(v));
+            else if (k == "max_depth") max_depth = std::max(-1, std::stoi(v));
+            else if (k == "crawl_batch_limit") crawl_batch_limit = std::max(0, std::stoi(v));
+            else if (k == "connect_timeout_sec") connect_timeout_sec = std::max(1L, std::stol(v));
+            else if (k == "request_timeout_sec") request_timeout_sec = std::max(1L, std::stol(v));
+            else if (k == "max_response_bytes") max_response_bytes = std::stoull(v);
+            else if (k == "max_redirects") max_redirects = std::max(0L, std::stol(v));
+            else if (k == "max_links_per_page") max_links_per_page = std::stoull(v);
+            else if (k == "domain_delay_ms") domain_delay_ms = std::max(0, std::stoi(v));
             else if (k == "user_agent" && !v.empty()) user_agent = v;
+            else if (k == "google_api_key") google_api_key = v;
+            else if (k == "google_cx") google_cx = v;
+            else if (k == "searxng_url") searxng_url = v;
         } catch (...) {
             // Ignore malformed numeric values in config
         }
@@ -107,7 +110,10 @@ bool Config::save() const {
         << "max_redirects=" << max_redirects << "\n"
         << "max_links_per_page=" << max_links_per_page << "\n"
         << "domain_delay_ms=" << domain_delay_ms << "\n"
-        << "user_agent=" << user_agent << "\n";
+        << "user_agent=" << user_agent << "\n"
+        << "google_api_key=" << google_api_key << "\n"
+        << "google_cx=" << google_cx << "\n"
+        << "searxng_url=" << searxng_url << "\n";
     ::chmod(config_path.c_str(), 0600);
     return true;
 }
