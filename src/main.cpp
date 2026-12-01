@@ -61,7 +61,7 @@ Global Options:
   --tor-port <port>             Tor SOCKS5h port (default: 9050)
   --strict-tor                  Route ALL traffic (even clearnet) over Tor SOCKS5h
   --threads <N>                 Crawler worker threads (default: 4)
-  --max-depth <N>               Max crawl depth (default: 3)
+  --max-depth <N>               Max crawl depth (-1=infinite, default: -1)
   --allow-clearnet-crawl        Follow clearnet links during crawl too
 )";
 }
@@ -317,7 +317,7 @@ int main(int argc, char** argv) {
             const std::string& k = args[2];
             const std::string& v = args[3];
             auto as_bool = [](const std::string& s) { return s == "1" || s == "true" || s == "yes"; };
-            if (k == "max_depth") cfg.max_depth = std::clamp(std::stoi(v), 0, 20);
+            if (k == "max_depth") cfg.max_depth = std::clamp(std::stoi(v), -1, 100);
             else if (k == "threads") cfg.threads = std::clamp(std::stoi(v), 1, 64);
             else if (k == "crawl_batch_limit") cfg.crawl_batch_limit = std::stoi(v);
             else if (k == "domain_delay_ms") cfg.domain_delay_ms = std::stoi(v);

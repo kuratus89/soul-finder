@@ -104,9 +104,9 @@ struct SettingItem {
 std::vector<SettingItem> build_settings_list(const Config& cfg) {
     return {
         {"darkweb_mode", "Darkweb Mode (true=.onion, false=normal)", cfg.darkweb_mode ? "true" : "false", true},
-        {"max_depth", "Max Crawl Depth (0-20)", std::to_string(cfg.max_depth), false},
+        {"max_depth", "Max Crawl Depth (-1=infinite, 0-100)", std::to_string(cfg.max_depth), false},
         {"threads", "Concurrent Crawlers (1-64)", std::to_string(cfg.threads), false},
-        {"crawl_batch_limit", "Crawl Batch Limit (0=unlimited)", std::to_string(cfg.crawl_batch_limit), false},
+        {"crawl_batch_limit", "Crawl Batch Limit (0=continuous)", std::to_string(cfg.crawl_batch_limit), false},
         {"domain_delay_ms", "Per-Host Politeness Delay (ms)", std::to_string(cfg.domain_delay_ms), false},
         {"max_links_per_page", "Max Links Per Page", std::to_string(cfg.max_links_per_page), false},
         {"max_response_bytes", "Max Response Size (bytes)", std::to_string(cfg.max_response_bytes), false},
@@ -130,9 +130,9 @@ void apply_setting(Config& cfg, const std::string& key, const std::string& val) 
             cfg.onion_only_crawl = cfg.darkweb_mode;
             cfg.include_clearnet_in_expand = !cfg.darkweb_mode;
         }
-        else if (key == "max_depth") cfg.max_depth = std::clamp(std::stoi(val), 0, 20);
+        else if (key == "max_depth") cfg.max_depth = std::clamp(std::stoi(val), -1, 100);
         else if (key == "threads") cfg.threads = std::clamp(std::stoi(val), 1, 64);
-        else if (key == "crawl_batch_limit") cfg.crawl_batch_limit = std::clamp(std::stoi(val), 0, 100000);
+        else if (key == "crawl_batch_limit") cfg.crawl_batch_limit = std::clamp(std::stoi(val), 0, 1000000);
         else if (key == "domain_delay_ms") cfg.domain_delay_ms = std::clamp(std::stoi(val), 0, 60000);
         else if (key == "max_links_per_page") cfg.max_links_per_page = std::clamp<size_t>(std::stoull(val), 10, 5000);
         else if (key == "max_response_bytes") cfg.max_response_bytes = std::clamp<size_t>(std::stoull(val), 4096, 50 * 1024 * 1024);

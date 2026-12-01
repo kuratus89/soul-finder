@@ -91,8 +91,8 @@ void Crawler::process_item(const QueueItem& item, CrawlProgressCb progress_cb) {
                 stats_.keywords_registered += static_cast<int64_t>(kw_count);
             }
 
-            // Enqueue newly discovered links if within max_depth
-            if (item.depth < cfg_.max_depth) {
+            // Enqueue newly discovered links if within max_depth (-1 = infinite)
+            if (cfg_.max_depth < 0 || item.depth < cfg_.max_depth) {
                 for (const auto& link : page.links) {
                     auto p = parse_and_canonicalize_url(link);
                     if (!p.valid) continue;
@@ -147,16 +147,25 @@ void Crawler::run(int max_pages, CrawlProgressCb progress_cb) {
     storage_.reset_stuck_in_progress();
 
     int n_threads = std::max(1, cfg_.threads);
+    std::atomic<int> active_workers{0};
     std::vector<std::thread> workers;
     workers.reserve(n_threads);
 
     for (int t = 0; t < n_threads; ++t) {
-        workers.emplace_back([this, max_pages, &progress_cb]() {
+        workers.emplace_back([this, max_pages, &active_workers, &progress_cb]() {
             while (!stop_requested_.load()) {
                 if (max_pages > 0 && stats_.processed.load() >= max_pages) break;
                 auto item = storage_.pop_next_queued();
-                if (!item.has_value()) break;
+                if (!item.has_value()) {
+                    if (active_workers.load() > 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        continue;
+                    }
+                    break;
+                }
+                active_workers.fetch_add(1);
                 process_item(*item, progress_cb);
+                active_workers.fetch_sub(1);
             }
         });
     }

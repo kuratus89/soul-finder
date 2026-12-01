@@ -26,8 +26,8 @@ struct Config {
 
     // Crawler settings (tuned for postmarketOS aarch64)
     int threads = 4;
-    int max_depth = 3;
-    int crawl_batch_limit = 25;
+    int max_depth = -1; // -1 = infinite depth
+    int crawl_batch_limit = 0; // 0 = continuous until stopped or queue empty
     long connect_timeout_sec = 20;
     long request_timeout_sec = 30;
     size_t max_response_bytes = 2 * 1024 * 1024; // 2 MiB cap

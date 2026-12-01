@@ -69,8 +69,8 @@ bool Config::load_from_file(const std::string& path) {
             else if (k == "include_clearnet_in_expand") include_clearnet_in_expand = parse_bool(v);
             else if (k == "allow_onion_to_clearnet_redirect") allow_onion_to_clearnet_redirect = parse_bool(v);
             else if (k == "threads") threads = std::clamp(std::stoi(v), 1, 64);
-            else if (k == "max_depth") max_depth = std::clamp(std::stoi(v), 0, 20);
-            else if (k == "crawl_batch_limit") crawl_batch_limit = std::clamp(std::stoi(v), 0, 100000);
+            else if (k == "max_depth") max_depth = std::clamp(std::stoi(v), -1, 100);
+            else if (k == "crawl_batch_limit") crawl_batch_limit = std::clamp(std::stoi(v), 0, 1000000);
             else if (k == "connect_timeout_sec") connect_timeout_sec = std::clamp(std::stol(v), 1L, 120L);
             else if (k == "request_timeout_sec") request_timeout_sec = std::clamp(std::stol(v), 1L, 300L);
             else if (k == "max_response_bytes") max_response_bytes = std::clamp<size_t>(std::stoull(v), 4096, 50 * 1024 * 1024);
