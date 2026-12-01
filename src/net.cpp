@@ -152,6 +152,8 @@ HttpResponse NetClient::fetch_single(const std::string& url, bool use_tor, std::
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, ""); // Allow gzip/deflate
     curl_easy_setopt(curl, CURLOPT_DNS_CACHE_TIMEOUT, 300L); // Cache DNS 5 min per worker
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 512L);   // Abort stalled sockets (<512 B/s)
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 15L);     // for 15s continuously
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &wctx);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);

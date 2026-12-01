@@ -178,18 +178,27 @@ void Crawler::run(int max_pages, CrawlProgressCb progress_cb) {
                 }
 
                 if (!item.has_value()) {
+                    std::unordered_set<std::string> busy_copy;
                     bool others_busy = false;
                     {
                         std::lock_guard<std::mutex> lk(host_mu_);
-                        item = storage_.pop_next_queued_excluding(busy_hosts_);
-                        if (item.has_value()) {
-                            busy_hosts_.insert(item->host);
-                            pinned_host = item->host;
-                        } else {
-                            others_busy = !busy_hosts_.empty();
-                        }
+                        busy_copy = busy_hosts_;
+                        others_busy = !busy_hosts_.empty();
                     }
-                    if (!item.has_value()) {
+
+                    item = storage_.pop_next_queued_excluding(busy_copy);
+                    if (item.has_value()) {
+                        bool claimed = false;
+                        {
+                            std::lock_guard<std::mutex> lk(host_mu_);
+                            claimed = busy_hosts_.insert(item->host).second;
+                            if (claimed) pinned_host = item->host;
+                        }
+                        if (!claimed) {
+                            storage_.mark_queue_failed(item->id, true);
+                            continue;
+                        }
+                    } else {
                         if (others_busy) {
                             std::this_thread::sleep_for(std::chrono::milliseconds(100));
                             continue;
