@@ -30,7 +30,7 @@ std::string url_decode(const std::string& s) {
     return out;
 }
 
-// Unwrap DuckDuckGo /l/?uddg=<encoded_url> links
+// Unwrap DuckDuckGo /l/?uddg=<encoded_url> and Google /url?q=<encoded_url> links
 std::string unwrap_search_link(const std::string& link) {
     auto pos = link.find("uddg=");
     if (pos != std::string::npos) {
@@ -39,16 +39,34 @@ std::string unwrap_search_link(const std::string& link) {
         std::string enc = (end == std::string::npos) ? link.substr(start) : link.substr(start, end - start);
         return url_decode(enc);
     }
+    auto gpos = link.find("/url?q=");
+    if (gpos != std::string::npos) {
+        size_t start = gpos + 7;
+        size_t end = link.find('&', start);
+        std::string enc = (end == std::string::npos) ? link.substr(start) : link.substr(start, end - start);
+        return url_decode(enc);
+    }
     return link;
 }
 
 bool is_search_engine_host(const std::string& host) {
-    return host.find("duckduckgo.com") != std::string::npos ||
+    return host.find("google.") != std::string::npos ||
+           host.find("gstatic.com") != std::string::npos ||
+           host.find("googleapis.com") != std::string::npos ||
+           host.find("duckduckgo.com") != std::string::npos ||
            host.find("bing.com") != std::string::npos ||
+           host.find("microsoft.com") != std::string::npos ||
+           host.find("yahoo.com") != std::string::npos ||
+           host.find("yandex.") != std::string::npos ||
+           host.find("brave.com") != std::string::npos ||
+           host.find("startpage.com") != std::string::npos ||
+           host.find("ecosia.org") != std::string::npos ||
+           host.find("qwant.com") != std::string::npos ||
            host.find("mojeek.com") != std::string::npos ||
            host.find("ahmia.fi") != std::string::npos ||
-           host.find("ononoki.org") != std::string::npos ||
-           host.find("wikipedia.org") != std::string::npos;
+           host.find("wikipedia.org") != std::string::npos ||
+           host.find("algolia.com") != std::string::npos ||
+           host.find("w3.org") != std::string::npos;
 }
 
 } // namespace
@@ -81,16 +99,27 @@ ScopeResult ScopeExpander::expand(const std::string& keywords,
 
     std::vector<Engine> engines;
     if (search_clearnet) {
-        engines.push_back({"ahmia-clearnet", "https://ahmia.fi/search/?q=" + enc_kw, false});
-        engines.push_back({"ddg-onion", "https://html.duckduckgo.com/html/?q=" + enc_dot_onion_kw, false});
-        engines.push_back({"ddg-web", "https://html.duckduckgo.com/html/?q=" + enc_kw, false});
+        // Major Clearnet Search Engines
+        engines.push_back({"google-web", "https://www.google.com/search?q=" + enc_kw + "&num=20", false});
+        engines.push_back({"google-onion", "https://www.google.com/search?q=" + enc_dot_onion_kw + "&num=20", false});
+        engines.push_back({"bing-web", "https://www.bing.com/search?q=" + enc_kw, false});
         engines.push_back({"bing-onion", "https://www.bing.com/search?q=" + enc_onion_kw, false});
-        engines.push_back({"mojeek", "https://www.mojeek.com/search?q=" + enc_onion_kw, false});
-        engines.push_back({"searxng", "https://search.ononoki.org/search?q=" + enc_onion_kw, false});
-        engines.push_back({"reddit", "https://www.reddit.com/search.json?q=" + enc_onion_kw + "&limit=25", false});
-        engines.push_back({"github-repos", "https://api.github.com/search/repositories?q=" + enc_onion_kw + "&per_page=15", false});
-        engines.push_back({"ddg-github", "https://html.duckduckgo.com/html/?q=" + NetClient::url_encode("site:github.com " + keywords + " .onion"), false});
-        engines.push_back({"ddg-pastebin", "https://html.duckduckgo.com/html/?q=" + NetClient::url_encode("site:pastebin.com " + keywords + " .onion"), false});
+        engines.push_back({"ddg-web", "https://html.duckduckgo.com/html/?q=" + enc_kw, false});
+        engines.push_back({"ddg-onion", "https://html.duckduckgo.com/html/?q=" + enc_dot_onion_kw, false});
+        engines.push_back({"yahoo", "https://search.yahoo.com/search?p=" + (include_clearnet_results ? enc_kw : enc_onion_kw), false});
+        engines.push_back({"yandex", "https://yandex.com/search/?text=" + (include_clearnet_results ? enc_kw : enc_onion_kw), false});
+        engines.push_back({"brave", "https://search.brave.com/search?q=" + (include_clearnet_results ? enc_kw : enc_onion_kw), false});
+        engines.push_back({"startpage", "https://www.startpage.com/sp/search?query=" + (include_clearnet_results ? enc_kw : enc_onion_kw), false});
+        engines.push_back({"ecosia", "https://www.ecosia.org/search?q=" + (include_clearnet_results ? enc_kw : enc_onion_kw), false});
+        engines.push_back({"mojeek", "https://www.mojeek.com/search?q=" + (include_clearnet_results ? enc_kw : enc_onion_kw), false});
+        engines.push_back({"qwant", "https://api.qwant.com/v3/search/web?count=15&q=" + (include_clearnet_results ? enc_kw : enc_onion_kw) + "&locale=en_US", false});
+        // Darkweb Indexers, OSINT & Community Sources
+        engines.push_back({"ahmia-clearnet", "https://ahmia.fi/search/?q=" + enc_kw, false});
+        engines.push_back({"reddit", "https://www.reddit.com/search.json?q=" + (include_clearnet_results ? enc_kw : enc_onion_kw) + "&limit=25", false});
+        engines.push_back({"hackernews", "https://hn.algolia.com/api/v1/search?query=" + enc_kw + "&hitsPerPage=15", false});
+        engines.push_back({"github-repos", "https://api.github.com/search/repositories?q=" + (include_clearnet_results ? enc_kw : enc_onion_kw) + "&per_page=15", false});
+        engines.push_back({"ddg-github", "https://html.duckduckgo.com/html/?q=" + NetClient::url_encode("site:github.com " + keywords + (include_clearnet_results ? "" : " .onion")), false});
+        engines.push_back({"ddg-pastebin", "https://html.duckduckgo.com/html/?q=" + NetClient::url_encode("site:pastebin.com " + keywords + (include_clearnet_results ? "" : " .onion")), false});
         engines.push_back({"wikipedia", "https://en.wikipedia.org/w/api.php?action=opensearch&search=" + enc_kw + "&limit=10", false});
     }
     if (search_darkweb) {

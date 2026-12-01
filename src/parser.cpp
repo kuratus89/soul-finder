@@ -16,6 +16,22 @@ std::string to_lower(std::string s) {
     return s;
 }
 
+bool is_binary_or_asset_url(const std::string& url) {
+    std::string low = to_lower(url);
+    auto q = low.find('?');
+    if (q != std::string::npos) low = low.substr(0, q);
+    static const char* exts[] = {
+        ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".bmp",
+        ".css", ".js", ".woff", ".woff2", ".ttf", ".eot", ".otf",
+        ".mp4", ".mp3", ".webm", ".ogg", ".wav", ".avi",
+        ".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar", ".pdf"
+    };
+    for (const char* ext : exts) {
+        if (low.ends_with(ext)) return true;
+    }
+    return false;
+}
+
 std::string decode_basic_entities(const std::string& in) {
     std::string out;
     out.reserve(in.size());
@@ -119,12 +135,12 @@ ParsedPage parse_html_and_text(const std::string& body,
             else if (tag_head.starts_with("title")) in_title = true;
             else if (tag_head.starts_with("/title")) in_title = false;
             else if (!in_script && !in_style) {
-                if (tag_head.starts_with("a ") || tag_head.starts_with("area ") || tag_head.starts_with("link ")) {
+                if (tag_head.starts_with("a ") || tag_head.starts_with("area ")) {
                     if (page.links.size() < max_links) {
                         std::string href = decode_basic_entities(extract_attr(tag, "href"));
                         if (!href.empty()) {
                             if (auto resolved = resolve_url(base_url, href)) {
-                                if (seen_links.insert(*resolved).second) {
+                                if (!is_binary_or_asset_url(*resolved) && seen_links.insert(*resolved).second) {
                                     page.links.push_back(*resolved);
                                 }
                             }

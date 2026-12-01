@@ -64,20 +64,49 @@ void Crawler::process_item(const QueueItem& item, CrawlProgressCb progress_cb) {
 
     if (resp.ok && !resp.body.empty()) {
         site.content_hash = sha256_hex(resp.body);
-        ParsedUrl base = parse_and_canonicalize_url(item.url);
-        ParsedPage page = parse_html_and_text(resp.body, base, cfg_.max_links_per_page);
-        site.title = page.title;
-        site.meta_description = page.meta_description;
-        site.artifacts_json = page.artifacts_json;
 
-        int64_t site_id = storage_.upsert_site(site);
-        storage_.record_site_check(site_id, site.status, site.http_code, site.latency_ms, resp.error_msg);
+        std::string ct_low = resp.content_type;
+        for (char& c : ct_low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        bool is_indexable_text = ct_low.empty() ||
+                                 ct_low.find("text/html") != std::string::npos ||
+                                 ct_low.find("text/plain") != std::string::npos ||
+                                 ct_low.find("xhtml") != std::string::npos ||
+                                 ct_low.find("xml") != std::string::npos ||
+                                 ct_low.find("json") != std::string::npos;
 
-        // Register ALL keywords of this website via the Keyword-Code System
-        if (!page.words.empty()) {
-            auto codes = storage_.register_keywords_batch(site.url, page.words);
-            kw_count = codes.size();
-            stats_.keywords_registered += static_cast<int64_t>(kw_count);
+        if (is_indexable_text) {
+            ParsedUrl base = parse_and_canonicalize_url(item.url);
+            ParsedPage page = parse_html_and_text(resp.body, base, cfg_.max_links_per_page);
+            site.title = page.title;
+            site.meta_description = page.meta_description;
+            site.artifacts_json = page.artifacts_json;
+
+            int64_t site_id = storage_.upsert_site(site);
+            storage_.record_site_check(site_id, site.status, site.http_code, site.latency_ms, resp.error_msg);
+
+            // Register ALL keywords of this website via the Keyword-Bytecode System
+            if (!page.words.empty()) {
+                auto codes = storage_.register_keywords_batch(site.url, page.words);
+                kw_count = codes.size();
+                stats_.keywords_registered += static_cast<int64_t>(kw_count);
+            }
+
+            // Enqueue newly discovered links if within max_depth
+            if (item.depth < cfg_.max_depth) {
+                for (const auto& link : page.links) {
+                    auto p = parse_and_canonicalize_url(link);
+                    if (!p.valid) continue;
+                    if (cfg_.onion_only_crawl && !p.is_onion) continue;
+                    int prio = p.is_onion ? 120 : 80;
+                    if (storage_.enqueue_url(p.canonical(), p.host, p.is_onion, "crawl",
+                                             item.depth + 1, prio, "crawl", item.url)) {
+                        new_links++;
+                    }
+                }
+            }
+        } else {
+            int64_t site_id = storage_.upsert_site(site);
+            storage_.record_site_check(site_id, site.status, site.http_code, site.latency_ms, resp.error_msg);
         }
 
         // Enqueue Onion-Location mirror if advertised in headers
@@ -89,20 +118,6 @@ void Crawler::process_item(const QueueItem& item, CrawlProgressCb progress_cb) {
                                              item.depth + 1, 240, "header:onion-location", item.url)) {
                         new_links++;
                     }
-                }
-            }
-        }
-
-        // Enqueue newly discovered links if within max_depth
-        if (item.depth < cfg_.max_depth) {
-            for (const auto& link : page.links) {
-                auto p = parse_and_canonicalize_url(link);
-                if (!p.valid) continue;
-                if (cfg_.onion_only_crawl && !p.is_onion) continue;
-                int prio = p.is_onion ? 120 : 80;
-                if (storage_.enqueue_url(p.canonical(), p.host, p.is_onion, "crawl",
-                                         item.depth + 1, prio, "crawl", item.url)) {
-                    new_links++;
                 }
             }
         }
