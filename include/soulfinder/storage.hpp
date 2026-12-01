@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <sqlite3.h>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -164,8 +166,16 @@ private:
     sqlite3* read_db_ = nullptr; // Dedicated WAL read connection (never blocks on writer mu_)
     std::mutex mu_;
     std::mutex read_mu_;
+    std::mutex mem_mu_;
+
+    // Fast in-memory caches (O(1) RAM lookups, zero SQLite SELECT overhead on hot paths)
+    std::unordered_map<std::string, Bytecode> kw_cache_;
+    uint64_t next_kw_id_ = 1;
+    std::unordered_set<std::string> seen_queue_urls_;
+    std::unordered_map<std::string, std::deque<QueueItem>> host_queues_;
 
     void init_schema();
+    void preload_caches_locked();
     void exec_sql(const char* sql);
     int64_t ensure_site_stub_locked(const std::string& site_url);
     Bytecode register_keyword_locked(int64_t site_id,

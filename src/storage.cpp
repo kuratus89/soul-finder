@@ -160,6 +160,9 @@ void Storage::init_schema() {
     std::lock_guard<std::mutex> lock(mu_);
     exec_sql("PRAGMA journal_mode=WAL;");
     exec_sql("PRAGMA synchronous=NORMAL;");
+    exec_sql("PRAGMA cache_size=-65536;");
+    exec_sql("PRAGMA temp_store=MEMORY;");
+    exec_sql("PRAGMA wal_autocheckpoint=10000;");
     exec_sql("PRAGMA foreign_keys=ON;");
 
     exec_sql(R"SQL(
@@ -243,6 +246,74 @@ void Storage::init_schema() {
             PRIMARY KEY (site_id, code)
         );
     )SQL");
+    preload_caches_locked();
+}
+
+void Storage::preload_caches_locked() {
+    std::lock_guard<std::mutex> mlk(mem_mu_);
+    kw_cache_.clear();
+    seen_queue_urls_.clear();
+    host_queues_.clear();
+    next_kw_id_ = 1;
+
+    // 1. Load keyword -> bytecode cache
+    {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT id, word, code FROM keyword_entries;", -1, &stmt, nullptr) == SQLITE_OK) {
+            uint64_t max_id = 0;
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                uint64_t id = static_cast<uint64_t>(sqlite3_column_int64(stmt, 0));
+                if (id > max_id) max_id = id;
+                std::string word = col_text(stmt, 1);
+                Bytecode code = col_blob(stmt, 2);
+                if (!word.empty() && !code.empty()) {
+                    kw_cache_.emplace(std::move(word), std::move(code));
+                }
+            }
+            next_kw_id_ = max_id + 1;
+            sqlite3_finalize(stmt);
+        }
+    }
+
+    // 2. Load known queue URLs for O(1) deduplication
+    {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, "SELECT url FROM crawl_queue;", -1, &stmt, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                seen_queue_urls_.insert(col_text(stmt, 0));
+            }
+            sqlite3_finalize(stmt);
+        }
+    }
+
+    // 3. Load pending queued items into per-host RAM queues
+    {
+        const char* sql = R"SQL(
+            SELECT id, url, host, is_onion, stage, depth, priority, discovery_source, parent_url, state, attempts
+            FROM crawl_queue
+            WHERE state = 'queued'
+            ORDER BY priority DESC, id ASC;
+        )SQL";
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                QueueItem q;
+                q.id = sqlite3_column_int64(stmt, 0);
+                q.url = col_text(stmt, 1);
+                q.host = col_text(stmt, 2);
+                q.is_onion = sqlite3_column_int(stmt, 3) != 0;
+                q.stage = col_text(stmt, 4);
+                q.depth = sqlite3_column_int(stmt, 5);
+                q.priority = sqlite3_column_int(stmt, 6);
+                q.discovery_source = col_text(stmt, 7);
+                q.parent_url = col_text(stmt, 8);
+                q.state = "queued";
+                q.attempts = sqlite3_column_int(stmt, 10);
+                host_queues_[q.host].push_back(std::move(q));
+            }
+            sqlite3_finalize(stmt);
+        }
+    }
 }
 
 bool Storage::enqueue_url(const std::string& url,
@@ -253,11 +324,24 @@ bool Storage::enqueue_url(const std::string& url,
                           int priority,
                           const std::string& discovery_source,
                           const std::string& parent_url) {
+    {
+        std::lock_guard<std::mutex> mlk(mem_mu_);
+        if (seen_queue_urls_.find(url) != seen_queue_urls_.end()) {
+            return false;
+        }
+    }
     std::lock_guard<std::mutex> lock(mu_);
+    {
+        std::lock_guard<std::mutex> mlk(mem_mu_);
+        if (!seen_queue_urls_.insert(url).second) {
+            return false;
+        }
+    }
     const char* sql = R"SQL(
         INSERT OR IGNORE INTO crawl_queue
         (url, host, is_onion, stage, depth, priority, discovery_source, parent_url, state)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued');
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued')
+        RETURNING id;
     )SQL";
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return false;
@@ -269,41 +353,96 @@ bool Storage::enqueue_url(const std::string& url,
     sqlite3_bind_int(stmt, 6, priority);
     sqlite3_bind_text(stmt, 7, discovery_source.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 8, parent_url.c_str(), -1, SQLITE_TRANSIENT);
-    int rc = sqlite3_step(stmt);
+    int64_t qid = 0;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        qid = sqlite3_column_int64(stmt, 0);
+    }
     sqlite3_finalize(stmt);
-    return rc == SQLITE_DONE && sqlite3_changes(db_) > 0;
+    if (qid > 0) {
+        QueueItem q;
+        q.id = qid;
+        q.url = url;
+        q.host = host;
+        q.is_onion = is_onion;
+        q.stage = stage;
+        q.depth = depth;
+        q.priority = priority;
+        q.discovery_source = discovery_source;
+        q.parent_url = parent_url;
+        q.state = "queued";
+        std::lock_guard<std::mutex> mlk(mem_mu_);
+        host_queues_[host].push_back(std::move(q));
+        return true;
+    }
+    return false;
 }
 
 int Storage::enqueue_urls_batch(const std::vector<QueueCandidate>& items) {
     if (items.empty()) return 0;
+
+    // Filter out already-seen URLs in O(1) RAM before acquiring SQLite write lock
+    std::vector<const QueueCandidate*> fresh;
+    fresh.reserve(items.size());
+    {
+        std::lock_guard<std::mutex> mlk(mem_mu_);
+        for (const auto& it : items) {
+            if (seen_queue_urls_.insert(it.url).second) {
+                fresh.push_back(&it);
+            }
+        }
+    }
+    if (fresh.empty()) return 0;
+
     std::lock_guard<std::mutex> lock(mu_);
     exec_sql("BEGIN IMMEDIATE;");
     const char* sql = R"SQL(
         INSERT OR IGNORE INTO crawl_queue
         (url, host, is_onion, stage, depth, priority, discovery_source, parent_url, state)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued');
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued')
+        RETURNING id;
     )SQL";
     sqlite3_stmt* stmt = nullptr;
     int inserted = 0;
+    std::vector<QueueItem> new_items;
+    new_items.reserve(fresh.size());
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) == SQLITE_OK) {
-        for (const auto& it : items) {
+        for (const auto* it : fresh) {
             sqlite3_reset(stmt);
             sqlite3_clear_bindings(stmt);
-            sqlite3_bind_text(stmt, 1, it.url.c_str(), -1, SQLITE_STATIC);
-            sqlite3_bind_text(stmt, 2, it.host.c_str(), -1, SQLITE_STATIC);
-            sqlite3_bind_int(stmt, 3, it.is_onion ? 1 : 0);
-            sqlite3_bind_text(stmt, 4, it.stage.c_str(), -1, SQLITE_STATIC);
-            sqlite3_bind_int(stmt, 5, it.depth);
-            sqlite3_bind_int(stmt, 6, it.priority);
-            sqlite3_bind_text(stmt, 7, it.discovery_source.c_str(), -1, SQLITE_STATIC);
-            sqlite3_bind_text(stmt, 8, it.parent_url.c_str(), -1, SQLITE_STATIC);
-            if (sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db_) > 0) {
+            sqlite3_bind_text(stmt, 1, it->url.c_str(), -1, SQLITE_STATIC);
+            sqlite3_bind_text(stmt, 2, it->host.c_str(), -1, SQLITE_STATIC);
+            sqlite3_bind_int(stmt, 3, it->is_onion ? 1 : 0);
+            sqlite3_bind_text(stmt, 4, it->stage.c_str(), -1, SQLITE_STATIC);
+            sqlite3_bind_int(stmt, 5, it->depth);
+            sqlite3_bind_int(stmt, 6, it->priority);
+            sqlite3_bind_text(stmt, 7, it->discovery_source.c_str(), -1, SQLITE_STATIC);
+            sqlite3_bind_text(stmt, 8, it->parent_url.c_str(), -1, SQLITE_STATIC);
+            if (sqlite3_step(stmt) == SQLITE_ROW) {
+                QueueItem q;
+                q.id = sqlite3_column_int64(stmt, 0);
+                q.url = it->url;
+                q.host = it->host;
+                q.is_onion = it->is_onion;
+                q.stage = it->stage;
+                q.depth = it->depth;
+                q.priority = it->priority;
+                q.discovery_source = it->discovery_source;
+                q.parent_url = it->parent_url;
+                q.state = "queued";
+                new_items.push_back(std::move(q));
                 inserted++;
             }
         }
         sqlite3_finalize(stmt);
     }
     exec_sql("COMMIT;");
+
+    if (!new_items.empty()) {
+        std::lock_guard<std::mutex> mlk(mem_mu_);
+        for (auto& q : new_items) {
+            host_queues_[q.host].push_back(std::move(q));
+        }
+    }
     return inserted;
 }
 
@@ -312,107 +451,75 @@ std::optional<QueueItem> Storage::pop_next_queued() {
 }
 
 std::optional<QueueItem> Storage::pop_next_queued_for_host(const std::string& host) {
-    std::lock_guard<std::mutex> lock(mu_);
-    exec_sql("BEGIN IMMEDIATE;");
-    const char* sel = R"SQL(
-        SELECT id, url, host, is_onion, stage, depth, priority, discovery_source, parent_url, state, attempts
-        FROM crawl_queue
-        WHERE state = 'queued' AND host = ?
-        ORDER BY priority DESC, id ASC
-        LIMIT 1;
-    )SQL";
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sel, -1, &stmt, nullptr) != SQLITE_OK) {
-        exec_sql("ROLLBACK;");
-        return std::nullopt;
-    }
-    sqlite3_bind_text(stmt, 1, host.c_str(), -1, SQLITE_TRANSIENT);
     std::optional<QueueItem> item;
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        QueueItem q;
-        q.id = sqlite3_column_int64(stmt, 0);
-        q.url = col_text(stmt, 1);
-        q.host = col_text(stmt, 2);
-        q.is_onion = sqlite3_column_int(stmt, 3) != 0;
-        q.stage = col_text(stmt, 4);
-        q.depth = sqlite3_column_int(stmt, 5);
-        q.priority = sqlite3_column_int(stmt, 6);
-        q.discovery_source = col_text(stmt, 7);
-        q.parent_url = col_text(stmt, 8);
-        q.state = "in_progress";
-        q.attempts = sqlite3_column_int(stmt, 10) + 1;
-        item = q;
-    }
-    sqlite3_finalize(stmt);
-
-    if (item.has_value()) {
-        const char* upd = "UPDATE crawl_queue SET state='in_progress', attempts=attempts+1, updated_at=datetime('now') WHERE id=?;";
-        sqlite3_stmt* ustmt = nullptr;
-        if (sqlite3_prepare_v2(db_, upd, -1, &ustmt, nullptr) == SQLITE_OK) {
-            sqlite3_bind_int64(ustmt, 1, item->id);
-            sqlite3_step(ustmt);
-            sqlite3_finalize(ustmt);
+    {
+        std::lock_guard<std::mutex> mlk(mem_mu_);
+        auto it = host_queues_.find(host);
+        if (it == host_queues_.end() || it->second.empty()) {
+            if (it != host_queues_.end()) host_queues_.erase(it);
+            return std::nullopt;
         }
+        item = std::move(it->second.front());
+        it->second.pop_front();
+        if (it->second.empty()) host_queues_.erase(it);
     }
-    exec_sql("COMMIT;");
+
+    item->state = "in_progress";
+    item->attempts += 1;
+
+    std::lock_guard<std::mutex> lock(mu_);
+    const char* upd = "UPDATE crawl_queue SET state='in_progress', attempts=attempts+1, updated_at=datetime('now') WHERE id=?;";
+    sqlite3_stmt* ustmt = nullptr;
+    if (sqlite3_prepare_v2(db_, upd, -1, &ustmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(ustmt, 1, item->id);
+        sqlite3_step(ustmt);
+        sqlite3_finalize(ustmt);
+    }
     return item;
 }
 
 std::optional<QueueItem> Storage::pop_next_queued_excluding(const std::unordered_set<std::string>& busy_hosts) {
-    std::lock_guard<std::mutex> lock(mu_);
-    exec_sql("BEGIN IMMEDIATE;");
-    std::string sql = R"SQL(
-        SELECT id, url, host, is_onion, stage, depth, priority, discovery_source, parent_url, state, attempts
-        FROM crawl_queue
-        WHERE state = 'queued'
-    )SQL";
-    if (!busy_hosts.empty()) {
-        sql += " AND host NOT IN (";
-        for (size_t i = 0; i < busy_hosts.size(); ++i) {
-            if (i > 0) sql += ",";
-            sql += "?";
-        }
-        sql += ") ";
-    }
-    sql += " ORDER BY priority DESC, id ASC LIMIT 1;";
-
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-        exec_sql("ROLLBACK;");
-        return std::nullopt;
-    }
-    int idx = 1;
-    for (const auto& bh : busy_hosts) {
-        sqlite3_bind_text(stmt, idx++, bh.c_str(), -1, SQLITE_TRANSIENT);
-    }
     std::optional<QueueItem> item;
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        QueueItem q;
-        q.id = sqlite3_column_int64(stmt, 0);
-        q.url = col_text(stmt, 1);
-        q.host = col_text(stmt, 2);
-        q.is_onion = sqlite3_column_int(stmt, 3) != 0;
-        q.stage = col_text(stmt, 4);
-        q.depth = sqlite3_column_int(stmt, 5);
-        q.priority = sqlite3_column_int(stmt, 6);
-        q.discovery_source = col_text(stmt, 7);
-        q.parent_url = col_text(stmt, 8);
-        q.state = "in_progress";
-        q.attempts = sqlite3_column_int(stmt, 10) + 1;
-        item = q;
-    }
-    sqlite3_finalize(stmt);
+    {
+        std::lock_guard<std::mutex> mlk(mem_mu_);
+        std::string best_host;
+        int best_prio = -1000000;
+        int64_t best_id = 0;
 
-    if (item.has_value()) {
-        const char* upd = "UPDATE crawl_queue SET state='in_progress', attempts=attempts+1, updated_at=datetime('now') WHERE id=?;";
-        sqlite3_stmt* ustmt = nullptr;
-        if (sqlite3_prepare_v2(db_, upd, -1, &ustmt, nullptr) == SQLITE_OK) {
-            sqlite3_bind_int64(ustmt, 1, item->id);
-            sqlite3_step(ustmt);
-            sqlite3_finalize(ustmt);
+        for (auto it = host_queues_.begin(); it != host_queues_.end();) {
+            if (it->second.empty()) {
+                it = host_queues_.erase(it);
+                continue;
+            }
+            if (busy_hosts.find(it->first) == busy_hosts.end()) {
+                const auto& front = it->second.front();
+                if (best_host.empty() || front.priority > best_prio ||
+                    (front.priority == best_prio && front.id < best_id)) {
+                    best_host = it->first;
+                    best_prio = front.priority;
+                    best_id = front.id;
+                }
+            }
+            ++it;
         }
+        if (best_host.empty()) return std::nullopt;
+        auto& dq = host_queues_[best_host];
+        item = std::move(dq.front());
+        dq.pop_front();
+        if (dq.empty()) host_queues_.erase(best_host);
     }
-    exec_sql("COMMIT;");
+
+    item->state = "in_progress";
+    item->attempts += 1;
+
+    std::lock_guard<std::mutex> lock(mu_);
+    const char* upd = "UPDATE crawl_queue SET state='in_progress', attempts=attempts+1, updated_at=datetime('now') WHERE id=?;";
+    sqlite3_stmt* ustmt = nullptr;
+    if (sqlite3_prepare_v2(db_, upd, -1, &ustmt, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int64(ustmt, 1, item->id);
+        sqlite3_step(ustmt);
+        sqlite3_finalize(ustmt);
+    }
     return item;
 }
 
@@ -438,11 +545,36 @@ void Storage::mark_queue_failed(int64_t queue_id, bool requeue) {
         sqlite3_step(stmt);
         sqlite3_finalize(stmt);
     }
+    if (requeue) {
+        const char* sel = "SELECT id, url, host, is_onion, stage, depth, priority, discovery_source, parent_url, state, attempts FROM crawl_queue WHERE id=? LIMIT 1;";
+        sqlite3_stmt* sstmt = nullptr;
+        if (sqlite3_prepare_v2(db_, sel, -1, &sstmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(sstmt, 1, queue_id);
+            if (sqlite3_step(sstmt) == SQLITE_ROW) {
+                QueueItem q;
+                q.id = sqlite3_column_int64(sstmt, 0);
+                q.url = col_text(sstmt, 1);
+                q.host = col_text(sstmt, 2);
+                q.is_onion = sqlite3_column_int(sstmt, 3) != 0;
+                q.stage = col_text(sstmt, 4);
+                q.depth = sqlite3_column_int(sstmt, 5);
+                q.priority = sqlite3_column_int(sstmt, 6);
+                q.discovery_source = col_text(sstmt, 7);
+                q.parent_url = col_text(sstmt, 8);
+                q.state = "queued";
+                q.attempts = sqlite3_column_int(sstmt, 10);
+                std::lock_guard<std::mutex> mlk(mem_mu_);
+                host_queues_[q.host].push_back(std::move(q));
+            }
+            sqlite3_finalize(sstmt);
+        }
+    }
 }
 
 void Storage::reset_stuck_in_progress() {
     std::lock_guard<std::mutex> lock(mu_);
     exec_sql("UPDATE crawl_queue SET state='queued' WHERE state='in_progress';");
+    preload_caches_locked();
 }
 
 int64_t Storage::upsert_site(const SiteRecord& site) {
@@ -696,41 +828,30 @@ Bytecode Storage::register_keyword_locked(int64_t site_id,
     if (normalized_word.empty()) return {};
 
     Bytecode code;
-    // 1. Check if word already exists in keyword_entries
-    const char* sel = "SELECT code FROM keyword_entries WHERE word = ? LIMIT 1;";
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db_, sel, -1, &stmt, nullptr) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, normalized_word.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(stmt) == SQLITE_ROW) {
-            code = col_blob(stmt, 0);
+    bool is_new = false;
+    uint64_t new_id = 0;
+    {
+        std::lock_guard<std::mutex> mlk(mem_mu_);
+        auto it = kw_cache_.find(normalized_word);
+        if (it != kw_cache_.end()) {
+            code = it->second;
+        } else {
+            new_id = next_kw_id_++;
+            code = encode_bytecode(new_id);
+            kw_cache_.emplace(normalized_word, code);
+            is_new = true;
         }
-        sqlite3_finalize(stmt);
     }
 
-    // 2. If not, create a new compact binary LEB128 bytecode and insert into keyword_entries
-    if (code.empty()) {
-        static constexpr uint8_t pending_marker[1] = {0x00};
-        const char* ins_tmp = "INSERT INTO keyword_entries (code, word) VALUES (?, ?) RETURNING id;";
+    if (is_new) {
+        const char* ins = "INSERT OR IGNORE INTO keyword_entries (id, code, word) VALUES (?, ?, ?);";
         sqlite3_stmt* istmt = nullptr;
-        int64_t kw_id = 0;
-        if (sqlite3_prepare_v2(db_, ins_tmp, -1, &istmt, nullptr) == SQLITE_OK) {
-            sqlite3_bind_blob(istmt, 1, pending_marker, 1, SQLITE_STATIC);
-            sqlite3_bind_text(istmt, 2, normalized_word.c_str(), -1, SQLITE_TRANSIENT);
-            if (sqlite3_step(istmt) == SQLITE_ROW) {
-                kw_id = sqlite3_column_int64(istmt, 0);
-            }
+        if (sqlite3_prepare_v2(db_, ins, -1, &istmt, nullptr) == SQLITE_OK) {
+            sqlite3_bind_int64(istmt, 1, static_cast<int64_t>(new_id));
+            sqlite3_bind_blob(istmt, 2, code.data(), static_cast<int>(code.size()), SQLITE_STATIC);
+            sqlite3_bind_text(istmt, 3, normalized_word.c_str(), -1, SQLITE_STATIC);
+            sqlite3_step(istmt);
             sqlite3_finalize(istmt);
-        }
-        if (kw_id > 0) {
-            code = encode_bytecode(static_cast<uint64_t>(kw_id));
-            const char* upd = "UPDATE keyword_entries SET code = ? WHERE id = ?;";
-            sqlite3_stmt* ustmt = nullptr;
-            if (sqlite3_prepare_v2(db_, upd, -1, &ustmt, nullptr) == SQLITE_OK) {
-                sqlite3_bind_blob(ustmt, 1, code.data(), static_cast<int>(code.size()), SQLITE_TRANSIENT);
-                sqlite3_bind_int64(ustmt, 2, kw_id);
-                sqlite3_step(ustmt);
-                sqlite3_finalize(ustmt);
-            }
         }
     }
 
@@ -783,58 +904,65 @@ std::vector<Bytecode> Storage::register_keywords_batch(const std::string& site_u
     codes.reserve(keywords.size());
     if (keywords.empty()) return codes;
 
+    // Step 1: Resolve all words in O(1) RAM using kw_cache_, allocating new bytecodes only for brand-new words
+    struct NewKw {
+        uint64_t id;
+        Bytecode code;
+        std::string word;
+    };
+    std::vector<NewKw> new_words;
+    std::vector<std::string> norm_words;
+    norm_words.reserve(keywords.size());
+    for (const auto& kw : keywords) {
+        std::string w = normalize_word(kw);
+        if (!w.empty()) norm_words.push_back(std::move(w));
+    }
+
+    {
+        std::lock_guard<std::mutex> mlk(mem_mu_);
+        for (const auto& w : norm_words) {
+            auto it = kw_cache_.find(w);
+            if (it != kw_cache_.end()) {
+                codes.push_back(it->second);
+            } else {
+                uint64_t id = next_kw_id_++;
+                Bytecode c = encode_bytecode(id);
+                kw_cache_.emplace(w, c);
+                new_words.push_back({id, c, w});
+                codes.push_back(std::move(c));
+            }
+        }
+    }
+
+    // Step 2: Single fast batched SQLite write (ZERO SELECT or UPDATE queries!)
     std::lock_guard<std::mutex> lock(mu_);
     exec_sql("BEGIN IMMEDIATE;");
-    sqlite3_stmt* sel_stmt = nullptr;
     sqlite3_stmt* ins_stmt = nullptr;
-    sqlite3_stmt* upd_stmt = nullptr;
     sqlite3_stmt* child_stmt = nullptr;
     sqlite3_stmt* sc_stmt = nullptr;
     try {
         int64_t site_id = ensure_site_stub_locked(site_url);
 
-        sqlite3_prepare_v2(db_, "SELECT code FROM keyword_entries WHERE word = ? LIMIT 1;", -1, &sel_stmt, nullptr);
-        sqlite3_prepare_v2(db_, "INSERT INTO keyword_entries (code, word) VALUES (?, ?) RETURNING id;", -1, &ins_stmt, nullptr);
-        sqlite3_prepare_v2(db_, "UPDATE keyword_entries SET code = ? WHERE id = ?;", -1, &upd_stmt, nullptr);
+        if (!new_words.empty()) {
+            sqlite3_prepare_v2(db_, "INSERT OR IGNORE INTO keyword_entries (id, code, word) VALUES (?, ?, ?);", -1, &ins_stmt, nullptr);
+            if (ins_stmt) {
+                for (const auto& nw : new_words) {
+                    sqlite3_reset(ins_stmt);
+                    sqlite3_clear_bindings(ins_stmt);
+                    sqlite3_bind_int64(ins_stmt, 1, static_cast<int64_t>(nw.id));
+                    sqlite3_bind_blob(ins_stmt, 2, nw.code.data(), static_cast<int>(nw.code.size()), SQLITE_STATIC);
+                    sqlite3_bind_text(ins_stmt, 3, nw.word.c_str(), -1, SQLITE_STATIC);
+                    sqlite3_step(ins_stmt);
+                }
+                sqlite3_finalize(ins_stmt);
+                ins_stmt = nullptr;
+            }
+        }
+
         sqlite3_prepare_v2(db_, "INSERT OR IGNORE INTO keyword_children (code, site_id, site_url) VALUES (?, ?, ?);", -1, &child_stmt, nullptr);
         sqlite3_prepare_v2(db_, "INSERT OR IGNORE INTO site_keyword_codes (site_id, code) VALUES (?, ?);", -1, &sc_stmt, nullptr);
 
-        static constexpr uint8_t pending_marker[1] = {0x00};
-        for (const auto& kw : keywords) {
-            std::string word = normalize_word(kw);
-            if (word.empty()) continue;
-
-            Bytecode code;
-            if (sel_stmt) {
-                sqlite3_reset(sel_stmt);
-                sqlite3_clear_bindings(sel_stmt);
-                sqlite3_bind_text(sel_stmt, 1, word.c_str(), -1, SQLITE_STATIC);
-                if (sqlite3_step(sel_stmt) == SQLITE_ROW) {
-                    code = col_blob(sel_stmt, 0);
-                }
-            }
-
-            if (code.empty() && ins_stmt && upd_stmt) {
-                sqlite3_reset(ins_stmt);
-                sqlite3_clear_bindings(ins_stmt);
-                sqlite3_bind_blob(ins_stmt, 1, pending_marker, 1, SQLITE_STATIC);
-                sqlite3_bind_text(ins_stmt, 2, word.c_str(), -1, SQLITE_STATIC);
-                int64_t kw_id = 0;
-                if (sqlite3_step(ins_stmt) == SQLITE_ROW) {
-                    kw_id = sqlite3_column_int64(ins_stmt, 0);
-                }
-                if (kw_id > 0) {
-                    code = encode_bytecode(static_cast<uint64_t>(kw_id));
-                    sqlite3_reset(upd_stmt);
-                    sqlite3_clear_bindings(upd_stmt);
-                    sqlite3_bind_blob(upd_stmt, 1, code.data(), static_cast<int>(code.size()), SQLITE_STATIC);
-                    sqlite3_bind_int64(upd_stmt, 2, kw_id);
-                    sqlite3_step(upd_stmt);
-                }
-            }
-
-            if (code.empty()) continue;
-
+        for (const auto& code : codes) {
             if (child_stmt) {
                 sqlite3_reset(child_stmt);
                 sqlite3_clear_bindings(child_stmt);
@@ -850,19 +978,13 @@ std::vector<Bytecode> Storage::register_keywords_batch(const std::string& site_u
                 sqlite3_bind_blob(sc_stmt, 2, code.data(), static_cast<int>(code.size()), SQLITE_STATIC);
                 sqlite3_step(sc_stmt);
             }
-            codes.push_back(std::move(code));
         }
 
-        if (sel_stmt) sqlite3_finalize(sel_stmt);
-        if (ins_stmt) sqlite3_finalize(ins_stmt);
-        if (upd_stmt) sqlite3_finalize(upd_stmt);
         if (child_stmt) sqlite3_finalize(child_stmt);
         if (sc_stmt) sqlite3_finalize(sc_stmt);
         exec_sql("COMMIT;");
     } catch (...) {
-        if (sel_stmt) sqlite3_finalize(sel_stmt);
         if (ins_stmt) sqlite3_finalize(ins_stmt);
-        if (upd_stmt) sqlite3_finalize(upd_stmt);
         if (child_stmt) sqlite3_finalize(child_stmt);
         if (sc_stmt) sqlite3_finalize(sc_stmt);
         exec_sql("ROLLBACK;");
