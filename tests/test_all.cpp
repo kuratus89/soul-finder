@@ -197,6 +197,11 @@ void test_crawler_e2e() {
         auto res = st.search_keywords({"cryptography", "vault"}, true);
         assert(res.size() == 1);
         assert(res[0].title == "Page Two");
+
+        // Same host with 2 sections (/, /page2) should appear as 1 unique site with page_count == 2
+        auto unique = st.list_unique_sites("all", false, 50, 0);
+        assert(unique.size() == 1);
+        assert(unique[0].page_count == 2);
     }
 
     stop_srv.store(true);

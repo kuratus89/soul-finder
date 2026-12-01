@@ -55,6 +55,7 @@ Commands:
   config [show | set <k> <v>]   View or update persistent settings (max_depth, etc.)
 
 Global Options:
+  --mode <darkweb|normal>       Switch between Darkweb (.onion) and Normal Web mode
   --db <path>                   SQLite database path
   --tor-host <ip>               Tor SOCKS5h host (default: 127.0.0.1)
   --tor-port <port>             Tor SOCKS5h port (default: 9050)
@@ -76,6 +77,11 @@ int main(int argc, char** argv) {
         if (a == "--help" || a == "-h") {
             print_help();
             return 0;
+        } else if (a == "--mode" && i + 1 < argc) {
+            std::string m = argv[++i];
+            cfg.darkweb_mode = (m != "normal");
+            cfg.onion_only_crawl = cfg.darkweb_mode;
+            cfg.include_clearnet_in_expand = !cfg.darkweb_mode;
         } else if (a == "--db" && i + 1 < argc) {
             cfg.db_path = argv[++i];
         } else if (a == "--tor-host" && i + 1 < argc) {
@@ -216,15 +222,19 @@ int main(int argc, char** argv) {
     if (cmd == "list") {
         std::string status = "all";
         bool onion_only = false;
+        bool all_pages = false;
         for (size_t i = 1; i < args.size(); ++i) {
             if (args[i] == "--status" && i + 1 < args.size()) status = args[++i];
             else if (args[i] == "--onion-only") onion_only = true;
+            else if (args[i] == "--all-pages") all_pages = true;
         }
-        auto sites = storage.list_sites(status, onion_only, 200, 0);
+        auto sites = all_pages ? storage.list_sites(status, onion_only, 200, 0)
+                               : storage.list_unique_sites(status, onion_only, 200, 0);
         for (const auto& s : sites) {
             std::cout << s.id << "\t" << s.status << "\t" << s.http_code << "\t"
                       << (s.is_onion ? "ONION" : "WEB") << "\t"
-                      << sanitize_for_terminal(s.url, 120) << "\t"
+                      << s.page_count << "p\t"
+                      << sanitize_for_terminal(all_pages ? s.url : s.host, 120) << "\t"
                       << sanitize_for_terminal(s.title, 50) << "\n";
         }
         return 0;

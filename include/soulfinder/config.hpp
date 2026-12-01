@@ -17,6 +17,7 @@ struct Config {
     uint16_t tor_socks_port = 9050;
 
     // Routing & Scope policy
+    bool darkweb_mode = true; // true = DARKWEB (.onion focus), false = NORMAL WEB (clearnet)
     bool strict_tor_only = false;
     bool onion_only_crawl = true;
     bool include_clearnet_in_expand = false;

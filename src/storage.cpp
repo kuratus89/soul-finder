@@ -479,6 +479,61 @@ std::vector<SiteRecord> Storage::list_sites(const std::string& status_filter,
     return out;
 }
 
+std::vector<SiteRecord> Storage::list_unique_sites(const std::string& status_filter,
+                                                   bool onion_only,
+                                                   int limit,
+                                                   int offset) {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::string where_clause = " WHERE 1=1 ";
+    if (!status_filter.empty() && status_filter != "all") {
+        where_clause += " AND status = ? ";
+    }
+    if (onion_only) {
+        where_clause += " AND is_onion = 1 ";
+    }
+
+    std::string sql = R"SQL(
+        WITH ranked AS (
+            SELECT id, url, host, is_onion, status, http_code, latency_ms, title,
+                   meta_description, server_header, onion_location, content_type,
+                   content_hash, depth, discovery_source, parent_url, artifacts_json,
+                   first_seen, last_checked, fail_count,
+                   COUNT(*) OVER (PARTITION BY host) AS page_count,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY host
+                       ORDER BY (status = 'online') DESC, length(url) ASC, id ASC
+                   ) AS rn
+            FROM sites
+        )SQL" + where_clause + R"SQL(
+        )
+        SELECT id, url, host, is_onion, status, http_code, latency_ms, title,
+               meta_description, server_header, onion_location, content_type,
+               content_hash, depth, discovery_source, parent_url, artifacts_json,
+               first_seen, last_checked, fail_count, page_count
+        FROM ranked
+        WHERE rn = 1
+        ORDER BY id DESC
+        LIMIT ? OFFSET ?;
+    )SQL";
+
+    sqlite3_stmt* stmt = nullptr;
+    std::vector<SiteRecord> out;
+    if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return out;
+    int idx = 1;
+    if (!status_filter.empty() && status_filter != "all") {
+        sqlite3_bind_text(stmt, idx++, status_filter.c_str(), -1, SQLITE_TRANSIENT);
+    }
+    sqlite3_bind_int(stmt, idx++, limit);
+    sqlite3_bind_int(stmt, idx++, offset);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        SiteRecord s = read_site_row(stmt);
+        s.page_count = sqlite3_column_int(stmt, 20);
+        out.push_back(std::move(s));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
 std::vector<std::string> Storage::get_known_onion_hosts(int limit) {
     std::lock_guard<std::mutex> lock(mu_);
     const char* sql = "SELECT DISTINCT host FROM sites WHERE is_onion = 1 LIMIT ?;";
@@ -651,6 +706,28 @@ std::vector<Bytecode> Storage::get_site_codes(int64_t site_id, int limit) {
     return out;
 }
 
+std::vector<Bytecode> Storage::get_host_codes(const std::string& host, int limit) {
+    std::lock_guard<std::mutex> lock(mu_);
+    const char* sql = R"SQL(
+        SELECT DISTINCT skc.code
+        FROM site_keyword_codes skc
+        JOIN sites s ON s.id = skc.site_id
+        WHERE s.host = ?
+        ORDER BY length(skc.code) ASC, skc.code ASC
+        LIMIT ?;
+    )SQL";
+    sqlite3_stmt* stmt = nullptr;
+    std::vector<Bytecode> out;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+    sqlite3_bind_text(stmt, 1, host.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 2, limit);
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        out.push_back(col_blob(stmt, 0));
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
 std::optional<KeywordEntry> Storage::lookup_word(const std::string& word) {
     std::string norm = normalize_word(word);
     if (norm.empty()) return std::nullopt;
@@ -699,20 +776,24 @@ std::vector<SiteRecord> Storage::search_keywords(const std::vector<std::string>&
     }
 
     std::string sql = R"SQL(
-        SELECT s.id, s.url, s.host, s.is_onion, s.status, s.http_code, s.latency_ms, s.title,
-               s.meta_description, s.server_header, s.onion_location, s.content_type,
-               s.content_hash, s.depth, s.discovery_source, s.parent_url, s.artifacts_json,
-               s.first_seen, s.last_checked, s.fail_count
+        SELECT MIN(s.id), MIN(s.url), s.host, MAX(s.is_onion),
+               CASE WHEN SUM(CASE WHEN s.status='online' THEN 1 ELSE 0 END) > 0 THEN 'online' ELSE MIN(s.status) END,
+               MAX(s.http_code), MIN(s.latency_ms),
+               MAX(s.title), MAX(s.meta_description), MAX(s.server_header), MAX(s.onion_location),
+               MAX(s.content_type), MAX(s.content_hash), MIN(s.depth),
+               MIN(s.discovery_source), MIN(s.parent_url), MAX(s.artifacts_json),
+               MIN(s.first_seen), MAX(s.last_checked), MIN(s.fail_count),
+               COUNT(DISTINCT s.id) AS page_count
         FROM sites s
         JOIN keyword_children kc ON kc.site_id = s.id
         JOIN keyword_entries ke ON ke.code = kc.code
         WHERE ke.word IN ()SQL" + placeholders + R"SQL()
-        GROUP BY s.id
+        GROUP BY s.host
     )SQL";
     if (match_all) {
         sql += " HAVING COUNT(DISTINCT ke.code) = ? ";
     }
-    sql += " ORDER BY (s.status = 'online') DESC, COUNT(DISTINCT ke.code) DESC, s.id DESC LIMIT ?;";
+    sql += " ORDER BY (SUM(CASE WHEN s.status='online' THEN 1 ELSE 0 END) > 0) DESC, COUNT(DISTINCT ke.code) DESC, MIN(s.id) DESC LIMIT ?;";
 
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return out;
@@ -726,7 +807,9 @@ std::vector<SiteRecord> Storage::search_keywords(const std::vector<std::string>&
     sqlite3_bind_int(stmt, idx++, limit);
 
     while (sqlite3_step(stmt) == SQLITE_ROW) {
-        out.push_back(read_site_row(stmt));
+        SiteRecord s = read_site_row(stmt);
+        s.page_count = sqlite3_column_int(stmt, 20);
+        out.push_back(std::move(s));
     }
     sqlite3_finalize(stmt);
     return out;

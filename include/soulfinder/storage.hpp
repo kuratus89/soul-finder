@@ -30,6 +30,7 @@ struct SiteRecord {
     std::string first_seen;
     std::string last_checked;
     int fail_count = 0;
+    int page_count = 1; // Number of crawled sections/pages for this host when grouped
 };
 
 struct QueueItem {
@@ -112,6 +113,11 @@ public:
                                        bool onion_only = false,
                                        int limit = 200,
                                        int offset = 0);
+    // Groups same-host URLs (different sections/paths) into a single site entry with page_count
+    std::vector<SiteRecord> list_unique_sites(const std::string& status_filter = "",
+                                              bool onion_only = false,
+                                              int limit = 200,
+                                              int offset = 0);
     std::vector<std::string> get_known_onion_hosts(int limit = 500);
 
     // Keyword-to-Bytecode System
@@ -126,6 +132,7 @@ public:
                                                   const std::vector<std::string>& keywords);
 
     std::vector<Bytecode> get_site_codes(int64_t site_id, int limit = 200);
+    std::vector<Bytecode> get_host_codes(const std::string& host, int limit = 200);
     std::optional<KeywordEntry> lookup_word(const std::string& word);
     std::vector<SiteRecord> search_keywords(const std::vector<std::string>& words,
                                             bool match_all = true,

@@ -66,6 +66,7 @@ void draw_site_modal(const SiteRecord& site, const std::vector<Bytecode>& codes)
 
     line("URL", site.url);
     line("Host", site.host);
+    line("Pages", std::to_string(site.page_count) + " section(s) indexed for this host");
     line("Type", site.is_onion ? ".onion (Tor v3)" : "Clearnet");
     line("Status", site.status + " (HTTP " + std::to_string(site.http_code) + ", " +
                        std::to_string(site.latency_ms) + "ms)");
@@ -102,6 +103,7 @@ struct SettingItem {
 
 std::vector<SettingItem> build_settings_list(const Config& cfg) {
     return {
+        {"darkweb_mode", "Darkweb Mode (true=.onion, false=normal)", cfg.darkweb_mode ? "true" : "false", true},
         {"max_depth", "Max Crawl Depth (0-20)", std::to_string(cfg.max_depth), false},
         {"threads", "Concurrent Crawlers (1-64)", std::to_string(cfg.threads), false},
         {"crawl_batch_limit", "Crawl Batch Limit (0=unlimited)", std::to_string(cfg.crawl_batch_limit), false},
@@ -123,7 +125,12 @@ std::vector<SettingItem> build_settings_list(const Config& cfg) {
 
 void apply_setting(Config& cfg, const std::string& key, const std::string& val) {
     try {
-        if (key == "max_depth") cfg.max_depth = std::clamp(std::stoi(val), 0, 20);
+        if (key == "darkweb_mode") {
+            cfg.darkweb_mode = !cfg.darkweb_mode;
+            cfg.onion_only_crawl = cfg.darkweb_mode;
+            cfg.include_clearnet_in_expand = !cfg.darkweb_mode;
+        }
+        else if (key == "max_depth") cfg.max_depth = std::clamp(std::stoi(val), 0, 20);
         else if (key == "threads") cfg.threads = std::clamp(std::stoi(val), 1, 64);
         else if (key == "crawl_batch_limit") cfg.crawl_batch_limit = std::clamp(std::stoi(val), 0, 100000);
         else if (key == "domain_delay_ms") cfg.domain_delay_ms = std::clamp(std::stoi(val), 0, 60000);
@@ -228,13 +235,13 @@ int TuiApp::run() {
         // Header bar
         attron(COLOR_PAIR(5));
         mvhline(0, 0, ' ', max_x);
-        mvprintw(0, 1, " SOULFINDER | TOR:%s | CRAWL:%s(%dx) | Sites:%lld (Up:%lld Dn:%lld .onion:%lld) | Q:%lld | KW:%lld ",
+        mvprintw(0, 1, " SOULFINDER | MODE:%s | TOR:%s | CRAWL:%s(%dx) | Sites:%lld (Up:%lld .onion:%lld) | Q:%lld | KW:%lld ",
+                 cfg_.darkweb_mode ? "DARKWEB" : "NORMAL",
                  tor_up ? "UP" : "DOWN",
                  crawl_active.load() ? "RUN" : "IDLE",
                  cfg_.threads,
                  static_cast<long long>(st.total_sites),
                  static_cast<long long>(st.online_sites),
-                 static_cast<long long>(st.down_sites),
                  static_cast<long long>(st.onion_sites),
                  static_cast<long long>(st.queue_pending),
                  static_cast<long long>(st.total_keywords));
@@ -262,8 +269,9 @@ int TuiApp::run() {
             std::string f = filters[filter_idx];
             bool onion_only = (f == "onion");
             std::string st_filter = onion_only ? "all" : f;
-            sites = storage_.list_sites(st_filter, onion_only, 200, 0);
-            mvprintw(3, 1, "Filter: [%s] ('f' cycle) | Showing %zu sites | 'x' Export / 'i' Import", f.c_str(), sites.size());
+            sites = storage_.list_unique_sites(st_filter, onion_only, 200, 0);
+            mvprintw(3, 1, "Unique Sites [%s] ('f' filter, 'm' mode=%s) | Showing %zu sites | 'x'/'i' Exp/Imp",
+                     f.c_str(), cfg_.darkweb_mode ? "DARKWEB" : "NORMAL", sites.size());
             if (selected >= static_cast<int>(sites.size())) selected = std::max(0, static_cast<int>(sites.size()) - 1);
 
             int start = std::max(0, selected - list_height / 2);
@@ -274,11 +282,12 @@ int TuiApp::run() {
                 attron(COLOR_PAIR(cp));
                 mvprintw(list_top + i, 1, "%-7s", s.status.c_str());
                 attroff(COLOR_PAIR(cp));
-                std::string title = sanitize_for_terminal(s.title.empty() ? "(no title)" : s.title, 28);
-                std::string url = sanitize_for_terminal(s.url, static_cast<size_t>(std::max(10, max_x - 48)));
-                printw(" %-3d %-6s %-28s %s",
+                std::string title = sanitize_for_terminal(s.title.empty() ? "(no title)" : s.title, 26);
+                std::string url = sanitize_for_terminal(s.host, static_cast<size_t>(std::max(10, max_x - 54)));
+                printw(" %-3d %-5s [%2dp] %-26s %s",
                        s.http_code,
                        s.is_onion ? "ONION" : "WEB",
+                       s.page_count,
                        title.c_str(),
                        url.c_str());
                 if (start + i == selected) attroff(A_REVERSE);
@@ -356,7 +365,8 @@ int TuiApp::run() {
         // Footer
         mvhline(max_y - 3, 0, ACS_HLINE, max_x);
         attron(COLOR_PAIR(1));
-        mvprintw(max_y - 1, 1, "1-5:Tab  /:Search  e:Expand  c:StartCrawl  s:StopCrawl  t:Crawlers(%d)  h:Hidden  x:Export  i:Import  q:Quit", cfg_.threads);
+        mvprintw(max_y - 1, 1, "1-5:Tab  m:Mode(%s)  /:Search  e:Expand  c:Start  s:Stop  t:Threads(%d)  h:Hidden  x/i:Exp/Imp  q:Quit",
+                 cfg_.darkweb_mode ? "DARK" : "WEB", cfg_.threads);
         attroff(COLOR_PAIR(1));
         refresh();
 
@@ -380,10 +390,10 @@ int TuiApp::run() {
             selected = 0;
         } else if (ch == '\n' || ch == KEY_ENTER || ch == ' ') {
             if (active_tab == 0 && selected < static_cast<int>(sites.size())) {
-                auto codes = storage_.get_site_codes(sites[selected].id, 200);
+                auto codes = storage_.get_host_codes(sites[selected].host, 200);
                 draw_site_modal(sites[selected], codes);
             } else if (active_tab == 1 && selected < static_cast<int>(search_results.size())) {
-                auto codes = storage_.get_site_codes(search_results[selected].id, 200);
+                auto codes = storage_.get_host_codes(search_results[selected].host, 200);
                 draw_site_modal(search_results[selected], codes);
             } else if (active_tab == 4 && selected < static_cast<int>(settings_list.size())) {
                 const auto& item = settings_list[selected];
@@ -408,16 +418,23 @@ int TuiApp::run() {
                 active_tab = 1;
                 selected = 0;
             }
+        } else if (ch == 'm' || ch == 'M') {
+            apply_setting(cfg_, "darkweb_mode", "");
+            push_log(std::string("[mode] Switched to ") +
+                     (cfg_.darkweb_mode ? "DARKWEB (.onion focus; Stage 1 uses normal+darkweb to find .onion)"
+                                        : "NORMAL WEB (clearnet focus)"));
         } else if (ch == 'e') {
-            std::string kw = prompt_input(max_y, max_x, "Stage 1 Keywords (adds newly found sites to queue)");
+            std::string kw = prompt_input(max_y, max_x, "Stage 1 Keywords (searches all engines & related sites)");
             if (!kw.empty()) {
                 active_tab = 3;
-                push_log("Running Stage 1 scope expansion for: " + kw + " ...");
+                push_log("Running Stage 1 (" + std::string(cfg_.darkweb_mode ? "DARKWEB" : "NORMAL WEB") +
+                         ") for: " + kw + " ...");
                 NetClient net(cfg_);
                 ScopeExpander expander(cfg_, storage_, net);
-                auto res = expander.expand(kw, true, true, cfg_.include_clearnet_in_expand);
-                for (const auto& l : res.logs) push_log(l);
-                push_log("Queued +" + std::to_string(res.urls_discovered) + " new URLs.");
+                auto res = expander.expand(kw, true, cfg_.darkweb_mode, cfg_.include_clearnet_in_expand,
+                                           [&](const std::string& m) { push_log(m); });
+                push_log("Queued +" + std::to_string(res.urls_discovered) + " new URLs (" +
+                         std::to_string(res.onion_urls_discovered) + " .onion).");
                 tor_up = net.check_tor_proxy();
             }
         } else if (ch == 'h') {

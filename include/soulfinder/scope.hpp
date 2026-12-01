@@ -4,6 +4,7 @@
 #include "soulfinder/net.hpp"
 #include "soulfinder/storage.hpp"
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -16,15 +17,19 @@ struct ScopeResult {
     std::vector<std::string> logs;
 };
 
+using ScopeLogCb = std::function<void(const std::string& msg)>;
+
 class ScopeExpander {
 public:
     ScopeExpander(const Config& cfg, Storage& storage, const NetClient& net);
 
-    // Stage 1: Search clearnet + darkweb search engines for keywords and populate the first queue.
+    // Stage 1: Search all clearnet + darkweb engines + OSINT/related sites for keywords
+    // and populate the crawl queue.
     ScopeResult expand(const std::string& keywords,
                        bool search_clearnet = true,
                        bool search_darkweb = true,
-                       bool include_clearnet_results = false);
+                       bool include_clearnet_results = false,
+                       ScopeLogCb log_cb = nullptr);
 
 private:
     Config cfg_;

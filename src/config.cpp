@@ -59,6 +59,11 @@ bool Config::load_from_file(const std::string& path) {
         try {
             if (k == "tor_socks_host") tor_socks_host = v;
             else if (k == "tor_socks_port") tor_socks_port = static_cast<uint16_t>(std::stoi(v));
+            else if (k == "darkweb_mode") {
+                darkweb_mode = parse_bool(v);
+                onion_only_crawl = darkweb_mode;
+                include_clearnet_in_expand = !darkweb_mode;
+            }
             else if (k == "strict_tor_only") strict_tor_only = parse_bool(v);
             else if (k == "onion_only_crawl") onion_only_crawl = parse_bool(v);
             else if (k == "include_clearnet_in_expand") include_clearnet_in_expand = parse_bool(v);
@@ -86,6 +91,7 @@ bool Config::save() const {
     std::ofstream ofs(config_path);
     if (!ofs) return false;
     ofs << "# SoulFinder Configuration\n"
+        << "darkweb_mode=" << (darkweb_mode ? "true" : "false") << "\n"
         << "tor_socks_host=" << tor_socks_host << "\n"
         << "tor_socks_port=" << tor_socks_port << "\n"
         << "strict_tor_only=" << (strict_tor_only ? "true" : "false") << "\n"
