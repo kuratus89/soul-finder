@@ -130,6 +130,9 @@ Storage::Storage(const std::string& db_path) {
     if (sqlite3_open_v2(db_path.c_str(), &read_db_,
                         SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr) == SQLITE_OK) {
         sqlite3_busy_timeout(read_db_, 2000);
+        sqlite3_exec(read_db_, "PRAGMA cache_size=-131072;", nullptr, nullptr, nullptr);
+        sqlite3_exec(read_db_, "PRAGMA mmap_size=1073741824;", nullptr, nullptr, nullptr);
+        sqlite3_exec(read_db_, "PRAGMA temp_store=MEMORY;", nullptr, nullptr, nullptr);
     } else {
         read_db_ = nullptr;
     }
@@ -160,9 +163,11 @@ void Storage::init_schema() {
     std::lock_guard<std::mutex> lock(mu_);
     exec_sql("PRAGMA journal_mode=WAL;");
     exec_sql("PRAGMA synchronous=NORMAL;");
-    exec_sql("PRAGMA cache_size=-65536;");
+    exec_sql("PRAGMA cache_size=-524288;");       // 512 MB RAM page cache
+    exec_sql("PRAGMA mmap_size=1073741824;");     // 1 GB memory-mapped I/O
     exec_sql("PRAGMA temp_store=MEMORY;");
-    exec_sql("PRAGMA wal_autocheckpoint=10000;");
+    exec_sql("PRAGMA wal_autocheckpoint=20000;");
+    exec_sql("PRAGMA journal_size_limit=268435456;");
     exec_sql("PRAGMA foreign_keys=ON;");
 
     exec_sql(R"SQL(
